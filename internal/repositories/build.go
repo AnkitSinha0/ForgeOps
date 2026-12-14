@@ -8,6 +8,7 @@ import (
 	"github.com/AnkitSinha0/forgeops/internal/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type BuildRepository interface {
@@ -27,6 +28,15 @@ type BuildRepository interface {
 	MarkSucceeded(ctx context.Context, tenantID, id uuid.UUID, imageRef string) error
 	// MarkFailed: queued or building → failed, sets Error and FinishedAt.
 	MarkFailed(ctx context.Context, tenantID, id uuid.UUID, reason string) error
+
+	// CreateForDelivery inserts b (queued) unless the project already has a build for
+	// b.DeliveryID. Either way it returns the build that holds that delivery, and
+	// created says which happened. b.DeliveryID must be set.
+	CreateForDelivery(ctx context.Context, b *models.Build) (stored *models.Build, created bool, err error)
+	// ClaimNextQueued moves the oldest queued build, of any tenant, to building and
+	// returns it. ErrNotFound when nothing is queued. Two executors calling it at
+	// once never get the same build.
+	ClaimNextQueued(ctx context.Context) (*models.Build, error)
 }
 
 type buildRepo struct{ db *gorm.DB }
@@ -100,6 +110,70 @@ func boundedReason(s string) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+func (r *buildRepo) CreateForDelivery(ctx context.Context, b *models.Build) (*models.Build, bool, error) {
+	if b.DeliveryID == nil {
+		return nil, false, ErrInvalid
+	}
+	b.Status = models.BuildQueued
+	// ON CONFLICT DO NOTHING, not "SELECT then INSERT": two copies of one delivery
+	// arriving together would both see nothing and both insert. The conflict target
+	// repeats the index's WHERE, because Postgres only matches a partial unique index
+	// when the statement names its predicate.
+	res := r.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:     []clause.Column{{Name: "project_id"}, {Name: "delivery_id"}},
+		TargetWhere: clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "delivery_id IS NOT NULL"}}},
+		DoNothing:   true,
+	}).Create(b)
+	if res.Error != nil {
+		return nil, false, writeErr(res.Error)
+	}
+	if res.RowsAffected == 1 {
+		return b, true, nil
+	}
+	var existing models.Build
+	err := r.db.WithContext(ctx).
+		Where("tenant_id = ? AND project_id = ? AND delivery_id = ?", b.TenantID, b.ProjectID, *b.DeliveryID).
+		Take(&existing).Error
+	if err != nil {
+		return nil, false, writeErr(err)
+	}
+	return &existing, false, nil
+}
+
+// ClaimNextQueued picks and moves a build in one statement. Two parts, two jobs:
+//
+//   - "AND status = 'queued'" on the outer UPDATE is what makes a claim exclusive.
+//     If two executors pick the same row, the second one's UPDATE waits for the
+//     first to commit, then re-checks its WHERE against the new row (Postgres does
+//     this for an UPDATE under READ COMMITTED), sees building, and matches nothing.
+//   - FOR UPDATE SKIP LOCKED is only for throughput: it makes the second executor
+//     pick the next row instead of waiting on the first one's and coming back empty.
+//
+// Phase 4 replaces this poll with a Redis Streams queue (DECISIONS.md 2026-11-26), but
+// the claim itself stays a conditional move out of queued: the Postgres row remains
+// the source of truth.
+func (r *buildRepo) ClaimNextQueued(ctx context.Context) (*models.Build, error) {
+	now := r.db.NowFunc()
+	var claimed []models.Build
+	err := r.db.WithContext(ctx).Raw(`
+		UPDATE builds SET status = ?, started_at = ?, updated_at = ?
+		WHERE status = ? AND id = (
+			SELECT id FROM builds WHERE status = ?
+			ORDER BY created_at, id
+			LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING *`,
+		models.BuildBuilding, now, now, models.BuildQueued, models.BuildQueued).Scan(&claimed).Error
+	if err != nil {
+		return nil, writeErr(err)
+	}
+	if len(claimed) == 0 {
+		return nil, ErrNotFound
+	}
+	return &claimed[0], nil
 }
 
 // transition applies set only if the build is currently in one of from.

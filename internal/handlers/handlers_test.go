@@ -60,9 +60,10 @@ func newAPI(t *testing.T) *testAPI {
 		Health:      health.NewHandler("test", zap.NewNop()),
 		Tenants:     a.tenants,
 		APIKeys:     services.NewAPIKeyService(repositories.NewAPIKeyRepository(db)),
-		Projects:    services.NewProjectService(projects),
+		Projects:    services.NewProjectService(projects, keys),
 		EnvVars:     a.envVars,
 		Deployments: services.NewDeploymentService(projects, repositories.NewDeploymentRepository(db)),
+		Webhooks:    services.NewWebhookService(projects, repositories.NewBuildRepository(db), keys),
 	})
 	return a
 }

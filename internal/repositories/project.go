@@ -22,6 +22,14 @@ type ProjectRepository interface {
 	// Delete removes the project and, by cascade, its env vars, domains, builds
 	// and deployments. Stopping its containers first is the caller's job.
 	Delete(ctx context.Context, tenantID, id uuid.UUID) error
+
+	// SetWebhookSecret stores a sealed webhook secret, replacing any previous one.
+	SetWebhookSecret(ctx context.Context, tenantID, id uuid.UUID, sealed []byte) error
+	// FindForWebhook is the one lookup without a tenant. The webhook route has no
+	// API key: the request names a project, and its signature, checked with that
+	// project's secret, is the only proof of who sent it. Nothing from the row may
+	// be acted on until that check has passed.
+	FindForWebhook(ctx context.Context, id uuid.UUID) (*models.Project, error)
 }
 
 type projectRepo struct{ db *gorm.DB }
@@ -80,4 +88,22 @@ func (r *projectRepo) Update(ctx context.Context, p *models.Project) error {
 
 func (r *projectRepo) Delete(ctx context.Context, tenantID, id uuid.UUID) error {
 	return affected(r.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", tenantID, id).Delete(&models.Project{}))
+}
+
+func (r *projectRepo) SetWebhookSecret(ctx context.Context, tenantID, id uuid.UUID, sealed []byte) error {
+	if len(sealed) == 0 {
+		return ErrInvalid
+	}
+	res := r.db.WithContext(ctx).Model(&models.Project{}).
+		Where("tenant_id = ? AND id = ?", tenantID, id).
+		Updates(map[string]any{"webhook_secret": sealed, "updated_at": r.db.NowFunc()})
+	return affected(res)
+}
+
+func (r *projectRepo) FindForWebhook(ctx context.Context, id uuid.UUID) (*models.Project, error) {
+	var p models.Project
+	if err := r.db.WithContext(ctx).Where("id = ?", id).Take(&p).Error; err != nil {
+		return nil, writeErr(err)
+	}
+	return &p, nil
 }

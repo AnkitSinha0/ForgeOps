@@ -8,7 +8,7 @@
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?style=flat-square&logo=postgresql&logoColor=white)](#tech-stack)
 [![Redis](https://img.shields.io/badge/Redis-7-DC382D?style=flat-square&logo=redis&logoColor=white)](#tech-stack)
 [![Sandbox](https://img.shields.io/badge/sandbox-gVisor%20runsc-f97316?style=flat-square)](#security-model)
-[![Status](https://img.shields.io/badge/status-pre--alpha%20%C2%B7%20phases%200%E2%80%932%20of%2014%20done-f59e0b?style=flat-square)](#roadmap)
+[![Status](https://img.shields.io/badge/status-pre--alpha%20%C2%B7%20phases%200%E2%80%933%20of%2014%20done-f59e0b?style=flat-square)](#roadmap)
 
 **Push to a Git repo. Get a live HTTPS URL. Safely.**<br>
 ForgeOps builds every commit in a gVisor sandbox, deploys it as an immutable container behind a dynamic router,<br>
@@ -42,7 +42,8 @@ Most "mini-Heroku" projects stop at "it deploys". ForgeOps is built around the h
 | **Tenant-scoped data layer** | Every query is scoped by tenant, backed by composite foreign keys | 1 (done) |
 | **Authenticated API** | Per-tenant API keys stored only as hashes; another tenant's resource is indistinguishable from a missing one | 2 (done) |
 | **Encrypted env vars** | AES-256-GCM, bound to the row so ciphertext can't be moved; values are write-only through the API | 2 (done) |
-| **Signed webhooks** | GitHub `X-Hub-Signature-256` HMAC is verified before anything is queued; `go-git` clones the exact commit | 3 |
+| **Signed webhooks** | Per-project secret; GitHub `X-Hub-Signature-256` HMAC is verified over the raw body before anything is queued; a redelivery is a no-op | 3 (done) |
+| **Guarded clones** | `go-git` fetches the exact pushed commit; connections to internal addresses are refused at connect time (DNS rebinding included), with size limits and a checkout no path or symlink can escape | 3 (done) |
 | **Build queue** | Redis-backed queue with atomic claims; per-build timeout and memory limit | 4 |
 | **Dynamic routing + auto TLS** | `httputil.ReverseProxy` driven by a Redis registry, certificates from ACME | 5 |
 | **Instant rollback** | Immutable deployments; rollback re-points the registry, with no rebuild | 5 |
@@ -191,7 +192,7 @@ Everything will be reproducible with `make loadtest` and `make chaostest`.
 
 ## Roadmap
 
-<img src="docs/assets/roadmap.svg" alt="Fourteen phases from foundation to a self-hostable release; Phases 0 to 2 are done, Phase 3 is next, Phase 6 is the centrepiece" width="100%">
+<img src="docs/assets/roadmap.svg" alt="Fourteen phases from foundation to a self-hostable release; Phases 0 to 3 are done, Phase 4 is next, Phase 6 is the centrepiece" width="100%">
 
 Each phase ends with something runnable and a check that actually runs.
 
@@ -200,8 +201,8 @@ Each phase ends with something runnable and a check that actually runs.
 | 0 | Foundation | Three services start, connect to infra, pass probes, drain on SIGTERM | **done** |
 | 1 | Domain model and repositories | The schema migrates and every repository passes CRUD tests | **done** |
 | 2 | Control plane API, auth, tenancy | Create a project, set env vars and list deployments with `curl`; cross-tenant reads fail | **done** |
-| 3 | Git integration | A push to a connected repo clones the exact commit; a bad signature gets a 401 | next |
-| 4 | Build executor | Push → build in a container → image; a build over its limit is killed cleanly | planned |
+| 3 | Git integration | A push to a connected repo clones the exact commit; a bad signature gets a 401 | **done** |
+| 4 | Build executor | Push → build in a container → image; a build over its limit is killed cleanly | next |
 | 5 | Deploy, router, TLS | Push to main → live on HTTPS in seconds → one-click rollback | planned |
 | 6 | **gVisor isolation** | Builds run under `runsc`; the hostile repo's escape attempts are all contained | planned |
 | 7 | Build cache | Identical layers stored once; cold versus warm build times published | planned |
@@ -344,6 +345,8 @@ internal/
   secrets/             AES-256-GCM with a versioned keyring
   services/            validation, encryption, pagination; no HTTP
   handlers/            routes, middleware, auth, one place errors become responses
+  git/                 webhook signatures, guarded clone, framework detection
+  worker/              the executor loop: claim a build, clone, detect, record
   testdb/              a private Postgres schema per test
 pkg/
   logger/              zap logger tagged with the service name
@@ -351,7 +354,7 @@ deploy/                docker-compose.yml for local infrastructure
 docs/diagrams/         build.py, the source of every diagram in this README
 ```
 
-Planned packages, added in the phase that needs them: `git` (3), `queue`, `builder`, `sandbox` (4–6), `router` (5), `cache` (7), `logstream` (8), `observability` (10), plus `web/` (12) and `loadtest/` (11).
+Planned packages, added in the phase that needs them: `queue`, `builder`, `sandbox` (4–6), `router` (5), `cache` (7), `logstream` (8), `observability` (10), plus `web/` (12) and `loadtest/` (11).
 
 ## Engineering approach
 

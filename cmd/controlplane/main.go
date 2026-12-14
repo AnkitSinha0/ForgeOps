@@ -94,9 +94,10 @@ func run() error {
 		),
 		Tenants:     services.NewTenantService(repositories.NewTenantRepository(db)),
 		APIKeys:     services.NewAPIKeyService(repositories.NewAPIKeyRepository(db)),
-		Projects:    services.NewProjectService(projects),
+		Projects:    services.NewProjectService(projects, keys),
 		EnvVars:     services.NewEnvVarService(projects, repositories.NewEnvVarRepository(db), keys),
 		Deployments: services.NewDeploymentService(projects, repositories.NewDeploymentRepository(db)),
+		Webhooks:    services.NewWebhookService(projects, repositories.NewBuildRepository(db), keys),
 	})
 
 	srv := httpserver.New(cfg.ControlPlane.Addr, r)

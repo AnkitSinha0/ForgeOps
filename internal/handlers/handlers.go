@@ -27,6 +27,7 @@ type Deps struct {
 	Projects    *services.ProjectService
 	EnvVars     *services.EnvVarService
 	Deployments *services.DeploymentService
+	Webhooks    *services.WebhookService
 }
 
 type handler struct {
@@ -36,6 +37,7 @@ type handler struct {
 	projects    *services.ProjectService
 	envVars     *services.EnvVarService
 	deployments *services.DeploymentService
+	webhooks    *services.WebhookService
 }
 
 const perRequestTimeout = 10 * time.Second
@@ -46,7 +48,7 @@ const perRequestTimeout = 10 * time.Second
 func NewRouter(d Deps) chi.Router {
 	h := &handler{
 		log: d.Log, tenants: d.Tenants, apiKeys: d.APIKeys, projects: d.Projects,
-		envVars: d.EnvVars, deployments: d.Deployments,
+		envVars: d.EnvVars, deployments: d.Deployments, webhooks: d.Webhooks,
 	}
 
 	r := chi.NewRouter()
@@ -60,6 +62,10 @@ func NewRouter(d Deps) chi.Router {
 
 	r.Get("/healthz", d.Health.Live)
 	r.Get("/readyz", d.Health.Ready)
+
+	// Outside /v1 on purpose: GitHub has no API key. The signature, checked against
+	// the named project's own secret, authenticates the request instead.
+	r.Post("/webhooks/github/{projectID}", h.githubWebhook)
 
 	r.Route("/v1", func(r chi.Router) {
 		r.Use(h.authenticate)
@@ -78,6 +84,7 @@ func NewRouter(d Deps) chi.Router {
 			r.Get("/{id}", h.getProject)
 			r.Put("/{id}", h.updateProject)
 			r.Delete("/{id}", h.deleteProject)
+			r.Post("/{id}/webhook-secret", h.rotateWebhookSecret)
 
 			r.Get("/{id}/env", h.listEnvVars)
 			r.Put("/{id}/env/{key}", h.setEnvVar)
@@ -174,17 +181,23 @@ func (h *handler) revokeAPIKey(w http.ResponseWriter, r *http.Request) {
 
 // ── projects ────────────────────────────────────────────────────────────────
 
+// projectView has no webhook secret. It appears only in the create and rotate
+// responses. WebhookPath is the path to give GitHub, under this server's public URL.
 type projectView struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	RepoURL   string    `json:"repo_url"`
-	Branch    string    `json:"branch"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	RepoURL     string    `json:"repo_url"`
+	Branch      string    `json:"branch"`
+	WebhookPath string    `json:"webhook_path"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 func viewProject(p models.Project) projectView {
-	return projectView{p.ID.String(), p.Name, p.RepoURL, p.Branch, p.CreatedAt.UTC(), p.UpdatedAt.UTC()}
+	return projectView{
+		p.ID.String(), p.Name, p.RepoURL, p.Branch, "/webhooks/github/" + p.ID.String(),
+		p.CreatedAt.UTC(), p.UpdatedAt.UTC(),
+	}
 }
 
 // projectRequest deliberately has no tenant_id or id field. Together with
@@ -205,13 +218,33 @@ func (h *handler) createProject(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err)
 		return
 	}
-	p, err := h.projects.Create(r.Context(), tenantFrom(r.Context()), req.input())
+	p, secret, err := h.projects.Create(r.Context(), tenantFrom(r.Context()), req.input())
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
 	w.Header().Set("Location", "/v1/projects/"+p.ID.String())
-	writeJSON(w, http.StatusCreated, viewProject(*p))
+	// One of the two responses that ever contain the webhook secret.
+	writeJSON(w, http.StatusCreated, struct {
+		projectView
+		WebhookSecret string `json:"webhook_secret"`
+	}{viewProject(*p), secret})
+}
+
+func (h *handler) rotateWebhookSecret(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(chi.URLParam(r, "id"))
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	secret, err := h.projects.RotateWebhookSecret(r.Context(), tenantFrom(r.Context()), id)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		WebhookSecret string `json:"webhook_secret"`
+	}{secret})
 }
 
 func (h *handler) listProjects(w http.ResponseWriter, r *http.Request) {
