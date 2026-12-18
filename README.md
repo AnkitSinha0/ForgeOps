@@ -32,7 +32,7 @@ Most "mini-Heroku" projects stop at "it deploys". ForgeOps is built around the h
 
 - **What can a malicious build do?** A `postinstall` script can try to read the host's files, call the control plane's database, reach another customer's container, fork-bomb the machine or eat all its memory. ForgeOps runs builds under [gVisor](https://gvisor.dev), where a user-space kernel answers the build's system calls, and it ships a hostile test repository that tries each of those attacks.
 - **How do you deploy without dropping traffic?** Deployments are immutable. The router reads a registry from Redis and gets pub/sub invalidations, so a new deploy or a rollback changes one entry and the proxy never restarts.
-- **How do you avoid paying for the same `node_modules` a thousand times?** Build layers are content-addressed with SHA-256 and reference-counted, using the dedup engine from [HashVault](https://github.com/AnkitSinha0/HashVault), so identical layers across all tenants are stored once.
+- **How do you avoid paying for the same `node_modules` a thousand times?** BuildKit decides what can be reused, because cache invalidation is a solved problem and ForgeOps doesn't reimplement it. Underneath, blobs are stored by [HashVault](https://github.com/AnkitSinha0/HashVault)'s content-defined chunking with reference counts, so a layer that differs by one package shares most of its bytes with the old one. How much that saves is measured in Phase 7, not assumed.
 
 ## Highlights
 
@@ -48,7 +48,7 @@ Most "mini-Heroku" projects stop at "it deploys". ForgeOps is built around the h
 | **Dynamic routing + auto TLS** | `httputil.ReverseProxy` driven by a Redis registry, certificates from ACME | 5 |
 | **Instant rollback** | Immutable deployments; rollback re-points the registry, with no rebuild | 5 |
 | **gVisor isolation** | No host filesystem, no route to the control plane, cgroup limits on memory, CPU and PIDs | 6 |
-| **Content-addressed build cache** | SHA-256 layer dedup with reference counting, reused from HashVault | 7 |
+| **Build cache + chunked blob store** | BuildKit's cache, scoped per project; HashVault's chunking and ref-counting under the image and cache blobs | 4, 7 |
 | **Live logs** | Server-Sent Events fed by Redis pub/sub, so any replica can serve any viewer | 8 |
 | **Quotas and custom domains** | Per-tenant resource quotas; DNS TXT verification for custom domains | 9 |
 | **Observability** | Prometheus metrics on every service, Grafana dashboards in the compose stack | 10 |
@@ -152,9 +152,12 @@ This is the centrepiece of the project (Phase 6). The threat model is simple: **
 
 <img src="docs/assets/build-cache.svg" alt="Nine layers from three tenants are hashed with SHA-256; repeated hashes only gain a reference, so six blobs are stored" width="100%">
 
-Two projects with the same `package-lock.json` produce the same `node_modules` layer, byte for byte. ForgeOps hashes every layer with SHA-256 and stores it under its digest, so the second copy costs one reference count, not another upload.
+Two projects with the same `package-lock.json` produce the same `node_modules` layer, byte for byte, and its blob is stored once under its SHA-256 digest. The split of work is deliberate:
 
-The engine comes from [HashVault](https://github.com/AnkitSinha0/HashVault), a content-addressed storage system with reference counting, which ForgeOps reuses here. Only the hashing, ref-count and storage-object pieces are extracted; HashVault itself isn't re-architected. Phase 7 publishes cold versus warm build times.
+- **BuildKit decides what is reusable** (Phase 4). Cache keys and invalidation are a solved, hard problem, so ForgeOps uses BuildKit's cache instead of writing its own. Each project gets its own cache scope: one tenant's cache is never imported into another tenant's build, because a poisoned cache entry would be a supply-chain attack.
+- **HashVault stores the bytes** (Phase 7). [HashVault](https://github.com/AnkitSinha0/HashVault)'s content-defined chunking and reference counting sit under the registry's blobs. Digest dedup only helps when two layers are identical; chunking also helps when they differ by one package. Blobs are shared across tenants only when the tenant proves it holds the bytes.
+
+Phase 7 publishes the comparison: bytes stored with digest-only dedup versus digest plus chunking, over real commit histories. If the saving is small, the README will say so.
 
 ## Live logs
 
@@ -205,7 +208,7 @@ Each phase ends with something runnable and a check that actually runs.
 | 4 | Build executor | Push → build in a container → image; a build over its limit is killed cleanly | next |
 | 5 | Deploy, router, TLS | Push to main → live on HTTPS in seconds → one-click rollback | planned |
 | 6 | **gVisor isolation** | Builds run under `runsc`; the hostile repo's escape attempts are all contained | planned |
-| 7 | Build cache | Identical layers stored once; cold versus warm build times published | planned |
+| 7 | Blob storage layer | HashVault chunking under the registry; stored bytes with and without chunking published | planned |
 | 8 | Log streaming | A build log streams live to several viewers at once | planned |
 | 9 | Quotas, custom domains, secrets | A tenant over quota is throttled; a custom domain is verified end to end | planned |
 | 10 | Observability | Grafana shows every number this README claims | planned |
@@ -354,7 +357,7 @@ deploy/                docker-compose.yml for local infrastructure
 docs/diagrams/         build.py, the source of every diagram in this README
 ```
 
-Planned packages, added in the phase that needs them: `queue`, `builder`, `sandbox` (4–6), `router` (5), `cache` (7), `logstream` (8), `observability` (10), plus `web/` (12) and `loadtest/` (11).
+Planned packages, added in the phase that needs them: `queue`, `builder`, `sandbox` (4–6), `router` (5), `blobstore` (7), `logstream` (8), `observability` (10), plus `web/` (12) and `loadtest/` (11).
 
 ## Engineering approach
 

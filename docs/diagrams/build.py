@@ -310,7 +310,7 @@ def banner():
     s.add(T(196, 146, "ForgeOps", 66, "url(#word)", 800, extra='letter-spacing="-2"'))
     s.add(T(199, 186, "A self-hostable PaaS, written in Go.", 16.5, MUTED))
     rows = [["git push → live URL", "gVisor sandbox", "1-write rollback"],
-            ["SHA-256 build cache", "SSE logs", "auto TLS"]]
+            ["BuildKit cache", "SSE logs", "auto TLS"]]
     cols = [EMBER, ROSE, GREEN, CYAN, AMBER, BLUE]
     i = 0
     for k, row in enumerate(rows):
@@ -782,7 +782,7 @@ def build_cache():
     s = SVG(W, H, "Content-addressed build cache",
             "Three tenants build nine layers. Each layer is hashed with SHA-256; a layer whose hash already "
             "exists only gains a reference, so nine layers become six stored blobs.")
-    s.header("BUILD CACHE · PHASE 7", "Identical layers are stored once, across every tenant")
+    s.header("BLOB STORE · PHASES 4 + 7", "BuildKit decides reuse; identical blobs are stored once")
     END = 13.2
 
     tenants = [("acme/web", "lockfile 7e3a…", [("node:22-alpine", "4f2a91", BLUE), ("node_modules", "9b7e05", CYAN), ("app source", "a0d4c2", GREEN)]),
@@ -893,7 +893,7 @@ def logs():
 # ── roadmap ─────────────────────────────────────────────────────────────────
 
 PHASES = ["Foundation", "Domain model", "API + tenancy", "Git + HMAC", "Build executor", "Deploy + router",
-          "gVisor sandbox", "Build cache", "Log streaming", "Quotas + domains", "Observability",
+          "gVisor sandbox", "Blob storage", "Log streaming", "Quotas + domains", "Observability",
           "Load + chaos", "Dashboard", "Ship + docs"]
 CENTREPIECE = 6
 
