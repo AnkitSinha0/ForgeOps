@@ -116,3 +116,26 @@
 **Predictions I got wrong:** none to review. There's no `Phase3.predict.md`; the author chose to skip the brief questions for this phase.
 
 **DECISIONS.md entries that mattered most:** the connect-time clone guard (the main SSRF defense, proven on the real network), and the replay analysis: an unsigned delivery ID would matter, but the branch-tip check makes an old replay fail at clone time.
+
+## Security audit of Phase 3 (2026-12-21)
+
+**Intended:** audit only what Phase 3 added (Phases 0-2 were audited 2026-11-11), fix what's found before Phase 4 builds images from the checkout.
+
+**How:** suite + vet + staticcheck + gosec + govulncheck (all clean at the start), then a full read of the Phase 3 code *and* the go-git code it relies on (pack parser, scanner, delta patching, pack writer). Each suspicion was measured with a throwaway probe before being called a finding, and each fix got a permanent regression test seen red first. Full log: `JIT/SecurityAudit-2026-12-21.md`.
+
+**Went well**
+- The pieces Phase 3 designed as security controls held: HMAC on raw bytes, one 401, sealed per-project secrets, the connect-time SSRF guard, `os.Root` writes.
+- The bomb fix needed no new knobs: the pack limits derive from the checkout's, and go-git's own size enforcement is what makes declared sizes trustworthy (read in the source, not assumed).
+- 4 new tests + 10 subtests; Linux `-race` 182 pass, 0 data races; real-network clone still passes.
+
+**Went wrong / surprised us**
+- **The limits sat on the wrong side of the expensive step.** Phase 3 bounded the download and the checkout, and the memory was spent in between, inside a library. A 1.1 MB pack → 1038 MiB. The Phase 3 notes even named go-git's delta resolution and deferred it to a cgroup, which would have turned it into an executor crash, not a contained failure.
+- A lexical check on a symlink can't see other symlinks. The tests had "nested ..", but never two links that are each fine alone.
+- The full Linux `-race` run fails on `6d68f7b` too: `sorry, too many clients already` (max_connections 100). It needs `-p 1` or a bigger `max_connections` in the test stack; the 2026-12-14 numbers came from a different run shape.
+
+**Would change**
+- For every limit, ask *where* the cost is paid, not only *whether* it is bounded: download, parse, inflate, write.
+- Read the library code on the hostile path (go-git's parser), not only its API.
+- Make `make test-db` safe for `-race` in Linux (`-p 1` or a higher `max_connections`).
+
+**DECISIONS.md entries that mattered most:** the spooled pack check (the only high finding, and a fix with numbers), and rejecting "supersede older queued builds", which would have been wrong because GitHub doesn't guarantee delivery order.

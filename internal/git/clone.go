@@ -6,10 +6,14 @@
 package git
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -21,14 +25,18 @@ import (
 
 	"github.com/go-git/go-billy/v5/osfs"
 	gogit "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/format/packfile"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/client"
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
+	"github.com/go-git/go-git/v5/storage"
 	"github.com/go-git/go-git/v5/storage/filesystem"
+	"github.com/go-git/go-git/v5/storage/memory"
 )
 
 var (
@@ -122,24 +130,220 @@ func (c *Cloner) Clone(ctx context.Context, repoURL, branch, sha, workspace stri
 		}
 	}
 
-	store := filesystem.NewStorage(osfs.New(gitDir), cache.NewObjectLRUDefault())
+	repo, err := c.fetch(ctx, repoURL, branch, sha, gitDir)
+	if err != nil {
+		return "", err
+	}
+	if err := c.checkout(ctx, repo, branch, sha, srcDir); err != nil {
+		return "", err
+	}
+	return srcDir, nil
+}
+
+// fetch downloads the branch's tip into a bare repository in gitDir. It is separate
+// from Clone so tests can point it at a local repository, which Clone's URL check and
+// the guarded transports would refuse.
+func (c *Cloner) fetch(ctx context.Context, repoURL, branch, sha, gitDir string) (*gogit.Repository, error) {
+	// Ask for the branch tip first: one small request instead of a whole download for
+	// a commit the checkout would refuse anyway. A queue of stale or invented commits
+	// (a tenant holds its own webhook secret) then costs one round trip each. The
+	// checkout repeats the check, because the branch can move between the two.
+	if err := c.checkTip(ctx, repoURL, branch, sha); err != nil {
+		return nil, err
+	}
 	// A nil worktree makes this a bare clone: go-git checks nothing out. The files are
-	// written by materialize below instead, where every path is checked first.
-	repo, err := gogit.CloneContext(ctx, store, nil, &gogit.CloneOptions{
+	// written by materialize instead, where every path is checked first.
+	repo, err := gogit.CloneContext(ctx, c.newStore(gitDir), nil, &gogit.CloneOptions{
 		URL:               repoURL,
-		ReferenceName:     ref,
+		ReferenceName:     plumbing.NewBranchReferenceName(branch),
 		SingleBranch:      true,
 		Depth:             1,
 		Tags:              gogit.NoTags,
 		RecurseSubmodules: gogit.NoRecurseSubmodules,
 	})
 	if err != nil {
-		return "", classify(ctx, err)
+		return nil, classify(ctx, err)
 	}
-	if err := c.checkout(ctx, repo, branch, sha, srcDir); err != nil {
-		return "", err
+	return repo, nil
+}
+
+// checkTip lists the remote's branches (Git's ref advertisement) and checks that
+// branch points at sha. A branch that is gone counts as moved.
+func (c *Cloner) checkTip(ctx context.Context, repoURL, branch, sha string) error {
+	remote := gogit.NewRemote(memory.NewStorage(), &config.RemoteConfig{Name: gogit.DefaultRemoteName, URLs: []string{repoURL}})
+	refs, err := remote.ListContext(ctx, &gogit.ListOptions{})
+	if err != nil {
+		return classify(ctx, err)
 	}
-	return srcDir, nil
+	want := plumbing.NewBranchReferenceName(branch)
+	for _, r := range refs {
+		if r.Name() == want {
+			if r.Hash().String() != sha {
+				return ErrBranchMoved
+			}
+			return nil
+		}
+	}
+	return ErrBranchMoved
+}
+
+// newStore is the object store a fetch writes into: go-git's filesystem storage, with
+// the incoming pack checked against the limits before go-git indexes it.
+func (c *Cloner) newStore(gitDir string) storage.Storer {
+	return &limitedStore{
+		Storage: filesystem.NewStorage(osfs.New(gitDir), cache.NewObjectLRUDefault()),
+		limits:  c.limits,
+		dir:     gitDir,
+	}
+}
+
+// limitedStore exists because of how go-git indexes a fetched pack: it reads every
+// object, inflated, into memory, one after another. A blob of zeros compresses about
+// 1000:1, so the download budget doesn't bound that memory. Measured before this type
+// existed: a 1.1 MB pack holding a 1 GiB blob took the executor to 1038 MiB. A delta is
+// worse, at about 64 KiB of output per byte of delta.
+//
+// Every pack header and delta header states the inflated size in advance, and go-git
+// refuses an object that inflates past it (ErrInflatedSizeMismatch, and the target-size
+// check in its delta patching). So the declared sizes are a ceiling the parser can't
+// exceed. limitedStore reads them first, with constant memory, and only a pack that
+// fits reaches the parser.
+type limitedStore struct {
+	*filesystem.Storage
+	limits Limits
+	dir    string
+}
+
+// PackfileWriter is how go-git hands a fetched pack to storage. It gets a spool file
+// in place of the real writer: the real one starts indexing (and allocating) as the
+// bytes arrive, and its index runs to the end once it is closed.
+func (s *limitedStore) PackfileWriter() (io.WriteCloser, error) {
+	f, err := os.CreateTemp(s.dir, "incoming-*.pack")
+	if err != nil {
+		return nil, err
+	}
+	return &spooledPack{File: f, store: s}, nil
+}
+
+type spooledPack struct {
+	*os.File
+	store *limitedStore
+}
+
+// Close checks the spooled pack and only then copies it into go-git's own writer. A
+// refused pack never reaches that writer, so nothing of it is parsed or kept.
+func (p *spooledPack) Close() (err error) {
+	defer func() {
+		_ = p.File.Close()
+		if rerr := os.Remove(p.Name()); err == nil && rerr != nil {
+			err = rerr
+		}
+	}()
+	size, err := p.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	if size > 0 {
+		if _, err := p.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if err := checkPack(bufio.NewReader(p.File), p.store.limits); err != nil {
+			return err
+		}
+	}
+	if _, err := p.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	w, err := p.store.Storage.PackfileWriter()
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(w, p.File); err != nil {
+		_ = w.Close()
+		return err
+	}
+	return w.Close()
+}
+
+// checkPack reads every object's declared inflated size, refusing before inflating
+// an object whose header is already over a limit. For a delta, the size that matters
+// is the result's, which is the second number at the start of the delta itself.
+//
+// The limits come from the checkout's own: no single object may be larger than a file
+// may be, and all of them together may be only a little more than the checkout may
+// write (trees and the commit are the extra, MaxTotalBytes/8). A depth-1 fetch holds
+// one commit's files, so an honest pack fits. Each object also costs go-git parser
+// memory however small it is, so the count is capped at two per allowed file (a tree
+// per directory, at most one directory per file, and the commit).
+func checkPack(r io.Reader, l Limits) error {
+	s := packfile.NewScanner(r)
+	_, count, err := s.Header()
+	if err != nil {
+		return fmt.Errorf("reading the pack header: %w", err)
+	}
+	if int64(count) > 2*int64(l.MaxFiles)+1 {
+		return ErrTooLarge
+	}
+	maxTotal := l.MaxTotalBytes + l.MaxTotalBytes/8
+	// A delta that only inserts carries its whole result plus one opcode byte per 127
+	// bytes, so a delta may be a little longer than the file it builds.
+	maxDelta := l.MaxFileBytes + l.MaxFileBytes/64 + 64
+	var total int64
+	for range count {
+		oh, err := s.NextObjectHeader()
+		if err != nil {
+			return fmt.Errorf("reading the pack: %w", err)
+		}
+		size := oh.Length
+		if oh.Type.IsDelta() {
+			if oh.Length > maxDelta {
+				return ErrTooLarge
+			}
+			var head deltaHead
+			if _, _, err := s.NextObject(&head); err != nil {
+				return fmt.Errorf("reading the pack: %w", err)
+			}
+			if size, err = head.targetSize(); err != nil {
+				return err
+			}
+		}
+		total += size
+		if size > l.MaxFileBytes || total > maxTotal {
+			return ErrTooLarge
+		}
+		if !oh.Type.IsDelta() {
+			// Inflated only to find where the next object starts, and discarded.
+			if _, _, err := s.NextObject(io.Discard); err != nil {
+				return fmt.Errorf("reading the pack: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+// deltaHead keeps the first bytes of an inflated delta and discards the rest. The
+// delta starts with two varints: the base's size, then the result's.
+type deltaHead struct{ buf []byte }
+
+const deltaHeadBytes = 20 // two varints of at most 10 bytes each
+
+func (d *deltaHead) Write(p []byte) (int, error) {
+	if room := deltaHeadBytes - len(d.buf); room > 0 {
+		d.buf = append(d.buf, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
+}
+
+func (d *deltaHead) targetSize() (int64, error) {
+	r := bytes.NewReader(d.buf)
+	if _, err := binary.ReadUvarint(r); err != nil {
+		return 0, fmt.Errorf("reading the pack: bad delta header: %w", err)
+	}
+	target, err := binary.ReadUvarint(r)
+	if err != nil || target > math.MaxInt64 {
+		return 0, fmt.Errorf("reading the pack: bad delta header")
+	}
+	return int64(target), nil
 }
 
 // checkout writes the fetched branch's tip into srcDir, after checking it is the
@@ -210,6 +414,7 @@ func (c *Cloner) materialize(ctx context.Context, tree *object.Tree, dir string)
 	defer root.Close()
 
 	files, total := 0, int64(0)
+	var links []string
 	err = tree.Files().ForEach(func(f *object.File) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -233,6 +438,7 @@ func (c *Cloner) materialize(ctx context.Context, tree *object.Tree, dir string)
 		case filemode.Executable:
 			return writeFile(root, f, 0o755)
 		case filemode.Symlink:
+			links = append(links, f.Name)
 			return writeSymlink(root, f)
 		}
 		// Submodules never reach here (Files skips them). Anything else is a mode Git
@@ -245,7 +451,27 @@ func (c *Cloner) materialize(ctx context.Context, tree *object.Tree, dir string)
 	if err != nil && !errors.Is(err, ErrUnsafeRepo) && strings.HasPrefix(err.Error(), "invalid path") {
 		return fmt.Errorf("%w: %v", ErrUnsafeRepo, err)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return checkLinksStayInside(root, links)
+}
+
+// checkLinksStayInside resolves every symlink for real, once the whole tree is on disk.
+// checkSymlink judges one link by its text, and that can't see a chain: with d/s ->
+// "..", the target "d/s/.." reads as "d" but is the directory above the tree. os.Root
+// follows each link step by step and reports any step that leaves the tree, so this
+// catches every chain, in whatever order the tree listed its links. A link to a path
+// that doesn't exist inside the tree is allowed; it leads nowhere.
+func checkLinksStayInside(root *os.Root, links []string) error {
+	for _, name := range links {
+		if _, err := root.Stat(name); err != nil {
+			if err := unsafeOr(err); errors.Is(err, ErrUnsafeRepo) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func writeFile(root *os.Root, f *object.File, perm os.FileMode) error {
