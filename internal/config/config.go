@@ -49,7 +49,7 @@ type ExecutorConfig struct {
 	// WorkspaceDir holds one directory per build while it is cloned. The executor owns
 	// it: everything in it is deleted at boot. Each executor needs its own.
 	WorkspaceDir string
-	PollInterval time.Duration // how often to look for queued builds (Phase 4: a Redis queue)
+	PollInterval time.Duration // fallback: how long to wait for the Redis doorbell before claiming anyway
 }
 
 type RouterConfig struct {
@@ -91,7 +91,7 @@ func Load() (*Config, error) {
 	v.SetDefault("controlplane.addr", ":8080")
 	v.SetDefault("executor.ops_addr", ":8081")
 	v.SetDefault("executor.workspace_dir", filepath.Join(os.TempDir(), "forgeops-workspaces"))
-	v.SetDefault("executor.poll_interval", "2s")
+	v.SetDefault("executor.poll_interval", "30s")
 	v.SetDefault("router.addr", ":8000")
 	v.SetDefault("router.ops_addr", ":8082")
 	v.SetDefault("database.max_open_conns", 25)

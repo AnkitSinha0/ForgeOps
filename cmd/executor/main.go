@@ -1,6 +1,6 @@
-// Command executor is the ForgeOps build worker. Phase 3: it picks up queued builds,
-// clones each one's exact commit into a private workspace and detects the framework.
-// Building an image from it is Phase 4, and the Redis queue replaces polling there.
+// Command executor is the ForgeOps build worker. It waits on the Redis doorbell, claims
+// queued builds from Postgres under a lease, clones each one's exact commit into a
+// private workspace and detects the framework (Phase 4 adds the image build).
 package main
 
 import (
@@ -15,6 +15,7 @@ import (
 	"github.com/AnkitSinha0/forgeops/internal/git"
 	"github.com/AnkitSinha0/forgeops/internal/health"
 	"github.com/AnkitSinha0/forgeops/internal/httpserver"
+	"github.com/AnkitSinha0/forgeops/internal/queue"
 	"github.com/AnkitSinha0/forgeops/internal/repositories"
 	"github.com/AnkitSinha0/forgeops/internal/worker"
 	"github.com/AnkitSinha0/forgeops/pkg/logger"
@@ -68,7 +69,9 @@ func run() error {
 		repositories.NewBuildRepository(db),
 		repositories.NewProjectRepository(db),
 		git.NewCloner(git.DefaultLimits),
-		cfg.Executor.WorkspaceDir, cfg.Executor.PollInterval, log,
+		queue.NewDoorbell(rdb),
+		worker.Options{Workspace: cfg.Executor.WorkspaceDir, FallbackPoll: cfg.Executor.PollInterval},
+		log,
 	)
 	log.Info("executor started", zap.String("workspace", cfg.Executor.WorkspaceDir))
 

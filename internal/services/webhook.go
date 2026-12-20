@@ -46,6 +46,21 @@ type WebhookService struct {
 	// decoy is checked against when there is no real secret, so an unknown project
 	// costs the same HMAC as a known one.
 	decoy []byte
+	// notify is told when a new build is queued (the executor's doorbell). Optional.
+	notify BuildNotifier
+}
+
+// BuildNotifier wakes an executor. It returns nothing: the build row is already
+// queued in Postgres, so a failed notification only delays the build until the
+// executor's fallback poll, and must never fail the delivery.
+type BuildNotifier interface {
+	BuildQueued(ctx context.Context)
+}
+
+// WithNotifier sets who is told about newly queued builds.
+func (s *WebhookService) WithNotifier(n BuildNotifier) *WebhookService {
+	s.notify = n
+	return s
 }
 
 func NewWebhookService(projects repositories.ProjectRepository, builds repositories.BuildRepository, keys *secrets.Keyring) *WebhookService {
@@ -111,6 +126,9 @@ func (s *WebhookService) Receive(ctx context.Context, d Delivery) (WebhookResult
 	}
 	if !created {
 		return WebhookResult{Outcome: WebhookDuplicate, BuildID: b.ID}, nil
+	}
+	if s.notify != nil {
+		s.notify.BuildQueued(ctx)
 	}
 	return WebhookResult{Outcome: WebhookQueued, BuildID: b.ID}, nil
 }

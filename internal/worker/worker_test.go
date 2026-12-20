@@ -73,10 +73,40 @@ func (f fixture) queue(t *testing.T) *models.Build {
 	return b
 }
 
+// fakeBell counts rings and never blocks.
+type fakeBell struct {
+	mu    sync.Mutex
+	rings int
+}
+
+func (b *fakeBell) Ring(context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rings++
+	return nil
+}
+
+func (b *fakeBell) Wait(ctx context.Context, d time.Duration) (bool, error) {
+	return false, nil
+}
+
+func (b *fakeBell) count() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rings
+}
+
 func (f fixture) worker(t *testing.T, c Cloner) (*Worker, string) {
 	t.Helper()
-	dir := t.TempDir()
-	return New(f.builds, repositories.NewProjectRepository(f.db), c, dir, time.Second, zap.NewNop()), dir
+	w, dir, _ := f.workerWith(t, c, Options{})
+	return w, dir
+}
+
+func (f fixture) workerWith(t *testing.T, c Cloner, opt Options) (*Worker, string, *fakeBell) {
+	t.Helper()
+	opt.Workspace = t.TempDir()
+	bell := &fakeBell{}
+	return New(f.builds, repositories.NewProjectRepository(f.db), c, bell, opt, zap.NewNop()), opt.Workspace, bell
 }
 
 func (f fixture) reload(t *testing.T, id uuid.UUID) *models.Build {

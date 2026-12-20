@@ -109,10 +109,15 @@ type Build struct {
 	// DeliveryID is GitHub's X-GitHub-Delivery for builds started by a webhook. It
 	// is unique per project, so a redelivered push can't start a second build.
 	DeliveryID *string
-	StartedAt  *time.Time
-	FinishedAt *time.Time
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	// Attempts counts how many times an executor has claimed the build. It is the
+	// fencing token for the lease: see BuildRepository.ClaimNextQueued.
+	Attempts int
+	// HeartbeatAt is renewed while an executor works on the build.
+	HeartbeatAt *time.Time
+	StartedAt   *time.Time
+	FinishedAt  *time.Time
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 func (b *Build) BeforeCreate(*gorm.DB) error { ensureID(&b.ID); return nil }
