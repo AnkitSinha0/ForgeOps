@@ -157,3 +157,27 @@ func TestReleaseAttempt(t *testing.T) {
 		t.Errorf("status %s error %q, want failed / shut down", got.Status, got.Error)
 	}
 }
+
+func TestAttemptLive(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	builds := NewBuildRepository(db)
+	newFixture(t, db, "acme")
+	ctx := context.Background()
+
+	b := claim(t, builds)
+	for _, c := range []struct {
+		attempt int
+		want    bool
+	}{{1, true}, {2, false}} {
+		got, err := builds.AttemptLive(ctx, b.ID, c.attempt)
+		must(t, err)
+		if got != c.want {
+			t.Errorf("AttemptLive(attempt %d) = %v, want %v", c.attempt, got, c.want)
+		}
+	}
+	must(t, builds.FailAttempt(ctx, b.TenantID, b.ID, 1, "done"))
+	if got, _ := builds.AttemptLive(ctx, b.ID, 1); got {
+		t.Error("a finished build's attempt is still live")
+	}
+}

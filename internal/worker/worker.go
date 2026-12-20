@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AnkitSinha0/forgeops/internal/builder"
 	"github.com/AnkitSinha0/forgeops/internal/git"
 	"github.com/AnkitSinha0/forgeops/internal/models"
 	"github.com/AnkitSinha0/forgeops/internal/repositories"
@@ -26,6 +27,14 @@ type Cloner interface {
 }
 
 var _ Cloner = (*git.Cloner)(nil)
+
+// ImageBuilder is the part of builder.Builder the worker uses.
+type ImageBuilder interface {
+	Build(ctx context.Context, job builder.Job) (imageRef string, err error)
+	Sweep(ctx context.Context, live builder.LiveFunc) error
+}
+
+var _ ImageBuilder = (*builder.Builder)(nil)
 
 // Bell is the doorbell (queue.Doorbell): Ring after handing a build back to the
 // queue, Wait for a new one. It carries no data, so losing a ring only delays a build
@@ -90,14 +99,16 @@ type Worker struct {
 	builds   repositories.BuildRepository
 	projects repositories.ProjectRepository
 	cloner   Cloner
+	images   ImageBuilder
 	bell     Bell
 	opt      Options
 	log      *zap.Logger
 }
 
 func New(builds repositories.BuildRepository, projects repositories.ProjectRepository, cloner Cloner,
-	bell Bell, opt Options, log *zap.Logger) *Worker {
-	return &Worker{builds: builds, projects: projects, cloner: cloner, bell: bell, opt: opt.withDefaults(), log: log}
+	images ImageBuilder, bell Bell, opt Options, log *zap.Logger) *Worker {
+	return &Worker{builds: builds, projects: projects, cloner: cloner, images: images, bell: bell,
+		opt: opt.withDefaults(), log: log}
 }
 
 // Run cleans the workspace, then runs builds until ctx ends. The reaper runs beside
@@ -107,6 +118,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	if err := w.sweep(); err != nil {
 		return err
 	}
+	w.sweepDaemons(ctx)
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error { w.reapLoop(gctx); return nil })
 	g.Go(func() error { w.buildLoop(gctx); return nil })
@@ -139,9 +151,19 @@ func (w *Worker) buildLoop(ctx context.Context) {
 	}
 }
 
+// reapLoop hands back dead executors' builds, then removes build daemons whose
+// attempt is over (a dead executor's daemon outlives it; once its build has been
+// handed back, the sweep sees the attempt is no longer live).
 func (w *Worker) reapLoop(ctx context.Context) {
 	for sleep(ctx, w.opt.StaleAfter/2) {
 		w.ReapOnce(ctx)
+		w.sweepDaemons(ctx)
+	}
+}
+
+func (w *Worker) sweepDaemons(ctx context.Context) {
+	if err := w.images.Sweep(ctx, w.builds.AttemptLive); err != nil && ctx.Err() == nil {
+		w.log.Error("sweeping build daemons", zap.Error(err))
 	}
 }
 
@@ -300,8 +322,8 @@ func (w *Worker) holdLease(ctx context.Context, cancelBuild context.CancelFunc, 
 	return func() bool { wg.Wait(); return lost }
 }
 
-// process clones and detects. Phase 4 step 2 adds the image build; until then every
-// build ends as failed, with a reason that says what was found.
+// process clones, detects and builds. It returns the image, or a reason the tenant
+// can read.
 func (w *Worker) process(ctx context.Context, b *models.Build, log *zap.Logger) outcome {
 	p, err := w.projects.FindByID(ctx, b.TenantID, b.ProjectID)
 	if err != nil {
@@ -332,7 +354,33 @@ func (w *Worker) process(ctx context.Context, b *models.Build, log *zap.Logger) 
 	}
 	log.Info("cloned and detected", zap.String("commit", b.CommitSHA),
 		zap.String("strategy", strategy.String()), zap.Duration("took", time.Since(start)))
-	return outcome{reason: fmt.Sprintf("cloned %s and detected %s; image builds arrive in Phase 4", b.CommitSHA[:12], strategy)}
+
+	start = time.Now()
+	ref, err := w.images.Build(ctx, builder.Job{
+		BuildID: b.ID, TenantID: b.TenantID, ProjectID: b.ProjectID, Attempt: b.Attempts,
+		Src: src, Work: dir, Strategy: strategy,
+	})
+	if err != nil {
+		log.Warn("image build failed", zap.Error(err), zap.Duration("took", time.Since(start)))
+		return outcome{reason: buildFailure(ctx, err)}
+	}
+	log.Info("image built", zap.String("image", ref), zap.Duration("took", time.Since(start)))
+	return outcome{imageRef: ref}
+}
+
+// buildFailure is what the tenant sees when the image build fails. The tenant's own
+// build output is theirs to see; the platform's errors (Docker, the registry) are not.
+func buildFailure(ctx context.Context, err error) string {
+	var be *builder.BuildError
+	switch {
+	case errors.As(err, &be):
+		return be.Error()
+	case errors.Is(err, builder.ErrTimeout), errors.Is(err, builder.ErrOutOfMemory), errors.Is(err, builder.ErrUnsupported):
+		return err.Error()
+	case ctx.Err() != nil:
+		return "the executor shut down during the build; push again to retry"
+	}
+	return "internal error: the build could not run"
 }
 
 // cloneFailure is what the tenant sees. Known failures are explained; anything else

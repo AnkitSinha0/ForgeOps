@@ -61,6 +61,10 @@ type BuildRepository interface {
 	// heartbeat is older than cutoff (its executor died). It returns how many were
 	// requeued and how many failed.
 	RequeueStale(ctx context.Context, cutoff time.Time, maxAttempts int, reason string) (requeued, failed int, err error)
+	// AttemptLive reports whether the build is building on this attempt. It is the
+	// executor's own question about its resources (build daemons), so it is not
+	// tenant-scoped, like ClaimNextQueued.
+	AttemptLive(ctx context.Context, id uuid.UUID, attempt int) (bool, error)
 }
 
 type buildRepo struct{ db *gorm.DB }
@@ -276,6 +280,13 @@ func (r *buildRepo) RequeueStale(ctx context.Context, cutoff time.Time, maxAttem
 		}
 	}
 	return requeued, failed, nil
+}
+
+func (r *buildRepo) AttemptLive(ctx context.Context, id uuid.UUID, attempt int) (bool, error) {
+	var n int64
+	err := r.db.WithContext(ctx).Model(&models.Build{}).
+		Where("id = ? AND status = ? AND attempts = ?", id, models.BuildBuilding, attempt).Count(&n).Error
+	return n > 0, writeErr(err)
 }
 
 // attemptTransition applies set only while the build is building on this attempt.
