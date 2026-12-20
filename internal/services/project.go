@@ -2,8 +2,12 @@ package services
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -12,6 +16,7 @@ import (
 	"github.com/AnkitSinha0/forgeops/internal/hostnames"
 	"github.com/AnkitSinha0/forgeops/internal/models"
 	"github.com/AnkitSinha0/forgeops/internal/repositories"
+	"github.com/AnkitSinha0/forgeops/internal/secrets"
 	"github.com/google/uuid"
 )
 
@@ -25,28 +30,78 @@ type ProjectInput struct {
 
 const defaultBranch = "main"
 
-// ProjectService manages projects.
+// ProjectService manages projects and their webhook secrets.
 type ProjectService struct {
 	projects repositories.ProjectRepository
+	keys     *secrets.Keyring
 }
 
-func NewProjectService(projects repositories.ProjectRepository) *ProjectService {
-	return &ProjectService{projects: projects}
+func NewProjectService(projects repositories.ProjectRepository, keys *secrets.Keyring) *ProjectService {
+	return &ProjectService{projects: projects, keys: keys}
 }
 
-// Create adds a project. An empty branch means main.
-func (s *ProjectService) Create(ctx context.Context, tenantID uuid.UUID, in ProjectInput) (*models.Project, error) {
+// Create adds a project with a new webhook secret, and returns that secret. This and
+// RotateWebhookSecret are the only times it leaves the server. An empty branch means
+// main.
+func (s *ProjectService) Create(ctx context.Context, tenantID uuid.UUID, in ProjectInput) (*models.Project, string, error) {
 	if in.Branch == "" {
 		in.Branch = defaultBranch
 	}
 	if err := checkProject(in); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	p := &models.Project{TenantID: tenantID, Name: in.Name, RepoURL: in.RepoURL, Branch: in.Branch}
+	// The ID is chosen here rather than by BeforeCreate, because the sealed secret is
+	// bound to it and has to exist before the INSERT.
+	p := &models.Project{ID: uuid.New(), TenantID: tenantID, Name: in.Name, RepoURL: in.RepoURL, Branch: in.Branch}
+	secret, sealed, err := s.newWebhookSecret(p.TenantID, p.ID)
+	if err != nil {
+		return nil, "", err
+	}
+	p.WebhookSecret = sealed
 	if err := s.projects.Create(ctx, p); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return p, nil
+	return p, secret, nil
+}
+
+// RotateWebhookSecret replaces the project's webhook secret and returns the new one.
+// The old one stops working at once, so the GitHub hook has to be updated with it.
+// Projects created before Phase 3 get their first secret this way.
+func (s *ProjectService) RotateWebhookSecret(ctx context.Context, tenantID, id uuid.UUID) (string, error) {
+	secret, sealed, err := s.newWebhookSecret(tenantID, id)
+	if err != nil {
+		return "", err
+	}
+	if err := s.projects.SetWebhookSecret(ctx, tenantID, id, sealed); err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
+// webhookSecretBytes is 256 bits, the size of HMAC-SHA256's output: a longer key adds
+// nothing, and a shorter one is the weak point.
+const webhookSecretBytes = 32
+
+// newWebhookSecret makes a random secret and seals it for one project. The secret is
+// stored reversibly, unlike an API key, because checking an HMAC needs the key itself.
+func (s *ProjectService) newWebhookSecret(tenantID, projectID uuid.UUID) (plain string, sealed []byte, err error) {
+	raw := make([]byte, webhookSecretBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", nil, fmt.Errorf("generating webhook secret: %w", err)
+	}
+	plain = hex.EncodeToString(raw)
+	sealed, err = s.keys.Seal([]byte(plain), webhookSecretBound(tenantID, projectID))
+	if err != nil {
+		return "", nil, fmt.Errorf("encrypting webhook secret: %w", err)
+	}
+	return plain, sealed, nil
+}
+
+// webhookSecretBound ties a sealed secret to its project. The label keeps it apart
+// from env var values, which are bound to tenant + project + key name: without it, an
+// env var's ciphertext could be copied into this column and decrypt.
+func webhookSecretBound(tenantID, projectID uuid.UUID) []byte {
+	return slices.Concat([]byte("webhook-secret\x00"), tenantID[:], projectID[:])
 }
 
 func (s *ProjectService) Get(ctx context.Context, tenantID, id uuid.UUID) (*models.Project, error) {

@@ -1,6 +1,6 @@
-// Command executor is the ForgeOps build worker: it claims builds from the
-// Redis queue, clones the repo and builds it inside a sandbox. Phase 0: boots,
-// connects to Postgres + Redis, serves health probes on its ops port.
+// Command executor is the ForgeOps build worker. Phase 3: it picks up queued builds,
+// clones each one's exact commit into a private workspace and detects the framework.
+// Building an image from it is Phase 4, and the Redis queue replaces polling there.
 package main
 
 import (
@@ -12,9 +12,14 @@ import (
 
 	"github.com/AnkitSinha0/forgeops/internal/config"
 	"github.com/AnkitSinha0/forgeops/internal/database"
+	"github.com/AnkitSinha0/forgeops/internal/git"
 	"github.com/AnkitSinha0/forgeops/internal/health"
 	"github.com/AnkitSinha0/forgeops/internal/httpserver"
+	"github.com/AnkitSinha0/forgeops/internal/repositories"
+	"github.com/AnkitSinha0/forgeops/internal/worker"
 	"github.com/AnkitSinha0/forgeops/pkg/logger"
+	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 const serviceName = "executor"
@@ -41,7 +46,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Postgres: build status/records. Redis: the build queue (Phase 4).
+	// Postgres: build records. Redis: the build queue (Phase 4).
 	db, err := database.NewPostgres(ctx, cfg.Database, cfg.App.Env, log)
 	if err != nil {
 		return err
@@ -59,8 +64,17 @@ func run() error {
 		health.Check{Name: "redis", Ping: database.PingRedis(rdb)},
 	)
 
-	log.Info("executor idle: the build-queue consumer arrives in Phase 4")
+	w := worker.New(
+		repositories.NewBuildRepository(db),
+		repositories.NewProjectRepository(db),
+		git.NewCloner(git.DefaultLimits),
+		cfg.Executor.WorkspaceDir, cfg.Executor.PollInterval, log,
+	)
+	log.Info("executor started", zap.String("workspace", cfg.Executor.WorkspaceDir))
 
 	srv := httpserver.New(cfg.Executor.OpsAddr, hh.OpsMux())
-	return httpserver.Serve(ctx, "ops", srv, cfg.App.ShutdownTimeout, log)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error { return w.Run(gctx) })
+	g.Go(func() error { return httpserver.Serve(gctx, "ops", srv, cfg.App.ShutdownTimeout, log) })
+	return g.Wait()
 }

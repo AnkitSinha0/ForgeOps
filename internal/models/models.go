@@ -46,13 +46,16 @@ func (k *APIKey) BeforeCreate(*gorm.DB) error { ensureID(&k.ID); return nil }
 
 // Project is one connected Git repository.
 type Project struct {
-	ID        uuid.UUID `gorm:"type:uuid;primaryKey"`
-	TenantID  uuid.UUID `gorm:"type:uuid"`
-	Name      string    // unique within the tenant
-	RepoURL   string
-	Branch    string // the branch whose pushes deploy
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID       uuid.UUID `gorm:"type:uuid;primaryKey"`
+	TenantID uuid.UUID `gorm:"type:uuid"`
+	Name     string    // unique within the tenant
+	RepoURL  string
+	Branch   string // the branch whose pushes deploy
+	// WebhookSecret is the sealed HMAC secret for GitHub webhooks (see
+	// services.ProjectService). Nil for projects created before Phase 3.
+	WebhookSecret []byte
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 func (p *Project) BeforeCreate(*gorm.DB) error { ensureID(&p.ID); return nil }
@@ -95,14 +98,17 @@ const (
 
 // Build is one attempt to turn a commit into a runnable image.
 type Build struct {
-	ID         uuid.UUID `gorm:"type:uuid;primaryKey"`
-	TenantID   uuid.UUID `gorm:"type:uuid"`
-	ProjectID  uuid.UUID `gorm:"type:uuid"`
-	CommitSHA  string    // full 40-character hex SHA, never a branch name
-	Branch     string
-	Status     BuildStatus
-	ImageRef   string // set when the build succeeds
-	Error      string // set when the build fails
+	ID        uuid.UUID `gorm:"type:uuid;primaryKey"`
+	TenantID  uuid.UUID `gorm:"type:uuid"`
+	ProjectID uuid.UUID `gorm:"type:uuid"`
+	CommitSHA string    // full 40-character hex SHA, never a branch name
+	Branch    string
+	Status    BuildStatus
+	ImageRef  string // set when the build succeeds
+	Error     string // set when the build fails
+	// DeliveryID is GitHub's X-GitHub-Delivery for builds started by a webhook. It
+	// is unique per project, so a redelivered push can't start a second build.
+	DeliveryID *string
 	StartedAt  *time.Time
 	FinishedAt *time.Time
 	CreatedAt  time.Time

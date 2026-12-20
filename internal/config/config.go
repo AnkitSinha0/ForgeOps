@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -44,6 +46,10 @@ type ControlPlaneConfig struct {
 
 type ExecutorConfig struct {
 	OpsAddr string // the executor has no public API, only health (and /metrics in Phase 10)
+	// WorkspaceDir holds one directory per build while it is cloned. The executor owns
+	// it: everything in it is deleted at boot. Each executor needs its own.
+	WorkspaceDir string
+	PollInterval time.Duration // how often to look for queued builds (Phase 4: a Redis queue)
 }
 
 type RouterConfig struct {
@@ -84,6 +90,8 @@ func Load() (*Config, error) {
 	v.SetDefault("app.shutdown_timeout", "15s")
 	v.SetDefault("controlplane.addr", ":8080")
 	v.SetDefault("executor.ops_addr", ":8081")
+	v.SetDefault("executor.workspace_dir", filepath.Join(os.TempDir(), "forgeops-workspaces"))
+	v.SetDefault("executor.poll_interval", "2s")
 	v.SetDefault("router.addr", ":8000")
 	v.SetDefault("router.ops_addr", ":8082")
 	v.SetDefault("database.max_open_conns", 25)
@@ -101,7 +109,9 @@ func Load() (*Config, error) {
 			Addr: v.GetString("controlplane.addr"),
 		},
 		Executor: ExecutorConfig{
-			OpsAddr: v.GetString("executor.ops_addr"),
+			OpsAddr:      v.GetString("executor.ops_addr"),
+			WorkspaceDir: v.GetString("executor.workspace_dir"),
+			PollInterval: v.GetDuration("executor.poll_interval"),
 		},
 		Router: RouterConfig{
 			Addr:    v.GetString("router.addr"),
@@ -128,6 +138,14 @@ func Load() (*Config, error) {
 	}
 	if cfg.App.ShutdownTimeout <= 0 {
 		return nil, fmt.Errorf("APP_SHUTDOWN_TIMEOUT must be positive, got %s", cfg.App.ShutdownTimeout)
+	}
+	if cfg.Executor.PollInterval < 100*time.Millisecond {
+		return nil, fmt.Errorf("EXECUTOR_POLL_INTERVAL must be at least 100ms, got %s", cfg.Executor.PollInterval)
+	}
+	// Relative would depend on the directory the executor happens to start in, and the
+	// executor deletes everything inside this directory at boot.
+	if !filepath.IsAbs(cfg.Executor.WorkspaceDir) {
+		return nil, fmt.Errorf("EXECUTOR_WORKSPACE_DIR must be an absolute path, got %q", cfg.Executor.WorkspaceDir)
 	}
 	if err := cfg.Database.check(); err != nil {
 		return nil, err

@@ -92,3 +92,27 @@
 - Run govulncheck at every phase boundary, not only in Phase 14's CI.
 
 **DECISIONS.md entries that mattered most:** the advisory migration lock (a real crash with a precise cause), and the canonical hostname (the unique index only protects the claim if a host has one spelling).
+
+## Phase 3 — Git integration (2026-12-14)
+
+**Intended:** a signed GitHub webhook turns a push into a queued build, the exact commit is cloned into a workspace, and the framework is detected. Clone-time checks stop repo URLs that resolve to internal addresses.
+
+**Went well**
+- Deliverable met with the real binaries: a push signed with openssl's HMAC (computed independently of the Go code) was queued (202), its redelivery returned the same build (200 `duplicate`), and the Linux executor cloned exactly `e9c026c611c1` of `sindresorhus/is` from GitHub in 1.56 s, detected `node (npm)`, and removed its workspace.
+- The SSRF guard was tested on the real network as well as in unit tests: `localtest.me` is a public name that resolves to 127.0.0.1, and the clone was refused at connect time.
+- 10 deliberate breakages. 8 were caught the first time. Dropping `Unmap()` wasn't (it fails safe: mapped public addresses were blocked too), so the test now requires `::ffff:140.82.112.3` to be allowed. Removing only `SKIP LOCKED` still isn't caught, by design (see below). govulncheck, staticcheck and gosec all clean. Full suite green on Windows and under `-race` in a Linux container (which also runs the three symlink tests Windows skips).
+
+**Went wrong / surprised us**
+- **The claim query was exclusive only by accident.** Its outer `UPDATE` matched on `id` alone, so `FOR UPDATE SKIP LOCKED` was quietly doing two jobs. Removing it wasn't caught by the 12-way race test; reading why showed that without it, a second claimer re-checks only `id` and claims the build again. Added `AND status = 'queued'` to the outer `UPDATE`, and a mutation removing both now fails the race test.
+- **The first end-to-end clone failed on Windows:** `sindresorhus/is` has `CLAUDE.md -> AGENTS.md`, and Windows without Developer Mode can't create symlinks. The pipeline did the right thing (claimed, cloned, generic "the clone failed" for the tenant, workspace removed), and production executors run on Linux, so the rerun used a Linux container. In-tree symlinks are becoming common (agent instruction files), so a Windows dev executor fails on more repos than expected.
+- go-git v5.19 already refuses `..` and `.git` while walking a tree, so most of the hostile-tree tests first failed on the error *type*, not on a write. Its error lives in an internal package; it's matched by message and reported as `ErrUnsafeRepo`.
+- I wrote "GitHub retries failed deliveries" in the brief, a code comment and two decisions. GitHub's docs say it never does. Corrected everywhere before commit; the design didn't depend on it, but the stated reason for "clone outside the request" changed (a slow response loses the push, rather than causing a retry).
+- A test-helper rename with `sed` also rewrote the `"sha1="` header in a test case into nonsense; caught by reading the diff.
+
+**Would change**
+- Write the mutation list before the tests, so each test is aimed at a specific breakage rather than checked against one afterwards.
+- Check third-party behavior claims (GitHub's retries) against the docs when writing the brief, not at the end.
+
+**Predictions I got wrong:** none to review. There's no `Phase3.predict.md`; the author chose to skip the brief questions for this phase.
+
+**DECISIONS.md entries that mattered most:** the connect-time clone guard (the main SSRF defense, proven on the real network), and the replay analysis: an unsigned delivery ID would matter, but the branch-tip check makes an old replay fail at clone time.
