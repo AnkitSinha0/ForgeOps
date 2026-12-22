@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AnkitSinha0/forgeops/internal/builder"
 	"github.com/AnkitSinha0/forgeops/internal/git"
 	"github.com/AnkitSinha0/forgeops/internal/models"
 	"github.com/AnkitSinha0/forgeops/internal/repositories"
@@ -73,10 +74,63 @@ func (f fixture) queue(t *testing.T) *models.Build {
 	return b
 }
 
+// fakeBell counts rings and never blocks.
+type fakeBell struct {
+	mu    sync.Mutex
+	rings int
+}
+
+func (b *fakeBell) Ring(context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rings++
+	return nil
+}
+
+func (b *fakeBell) Wait(ctx context.Context, d time.Duration) (bool, error) {
+	return false, nil
+}
+
+func (b *fakeBell) count() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rings
+}
+
 func (f fixture) worker(t *testing.T, c Cloner) (*Worker, string) {
 	t.Helper()
-	dir := t.TempDir()
-	return New(f.builds, repositories.NewProjectRepository(f.db), c, dir, time.Second, zap.NewNop()), dir
+	w, dir, _ := f.workerWith(t, c, Options{})
+	return w, dir
+}
+
+// fakeImages stands in for builder.Builder: it returns ref, or fails with err.
+type fakeImages struct {
+	ref string
+	err error
+	got builder.Job
+}
+
+func (f *fakeImages) Build(_ context.Context, job builder.Job) (string, error) {
+	f.got = job
+	if f.err != nil {
+		return "", f.err
+	}
+	return f.ref, nil
+}
+
+const testImage = "registry:5000/t/p@sha256:" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func (f fixture) workerWith(t *testing.T, c Cloner, opt Options) (*Worker, string, *fakeBell) {
+	t.Helper()
+	w, dir, bell, _ := f.workerWithImages(t, c, &fakeImages{ref: testImage}, opt)
+	return w, dir, bell
+}
+
+func (f fixture) workerWithImages(t *testing.T, c Cloner, images *fakeImages, opt Options) (*Worker, string, *fakeBell, *fakeImages) {
+	t.Helper()
+	opt.Workspace = t.TempDir()
+	bell := &fakeBell{}
+	return New(f.builds, repositories.NewProjectRepository(f.db), c, images, bell, opt, zap.NewNop()), opt.Workspace, bell, images
 }
 
 func (f fixture) reload(t *testing.T, id uuid.UUID) *models.Build {
@@ -93,16 +147,21 @@ func TestRunOneClonesDetectsAndCleansUp(t *testing.T) {
 	f := newFixture(t)
 	b := f.queue(t)
 	c := &fakeCloner{files: map[string]string{"package.json": `{"scripts":{"build":"x"}}`, "pnpm-lock.yaml": ""}}
-	w, _ := f.worker(t, c)
+	w, _, _, images := f.workerWithImages(t, c, &fakeImages{ref: testImage}, Options{})
 
 	did, err := w.RunOne(context.Background())
 	if err != nil || !did {
 		t.Fatalf("RunOne = %v, %v", did, err)
 	}
 	got := f.reload(t, b.ID)
-	if got.Status != models.BuildFailed || !strings.Contains(got.Error, "detected node (pnpm)") ||
-		!strings.Contains(got.Error, b.CommitSHA[:12]) || got.StartedAt == nil || got.FinishedAt == nil {
+	if got.Status != models.BuildSucceeded || got.ImageRef != testImage || got.Error != "" ||
+		got.StartedAt == nil || got.FinishedAt == nil {
 		t.Fatalf("build after RunOne = %+v", got)
+	}
+	// The builder got the detected strategy and this build's identity.
+	if images.got.Strategy.Framework != git.FrameworkNode || images.got.Strategy.PackageManager != "pnpm" ||
+		images.got.BuildID != b.ID || images.got.TenantID != b.TenantID || images.got.ProjectID != b.ProjectID {
+		t.Errorf("builder got %+v", images.got)
 	}
 	if _, err := os.Stat(c.saw); !os.IsNotExist(err) {
 		t.Fatalf("workspace %s still exists (err %v)", c.saw, err)
@@ -214,3 +273,42 @@ func TestSweepRemovesOnlyBuildWorkspaces(t *testing.T) {
 		}
 	}
 }
+
+// The tenant sees its own build output and the platform's limits; the platform's own
+// errors (Docker, the registry) stay generic.
+func TestRunOneBuildFailureReasons(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		err        error
+		want       string
+		mustNotSay string
+	}{
+		"tenant step failed": {&builder.BuildError{Tail: "npm ERR! missing script", Err: errors.New("exit 1")},
+			"the build failed:\nnpm ERR! missing script", ""},
+		"time limit":   {builder.ErrTimeout, builder.ErrTimeout.Error(), ""},
+		"memory limit": {builder.ErrOutOfMemory, builder.ErrOutOfMemory.Error(), ""},
+		"docker down": {errors.New("Cannot connect to the Docker daemon at unix:///var/run/docker.sock"),
+			"internal error: the build could not run", "docker.sock"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			b := f.queue(t)
+			c := &fakeCloner{files: map[string]string{"go.mod": "module x\n"}}
+			w, _, _, _ := f.workerWithImages(t, c, &fakeImages{err: tc.err}, Options{})
+			if _, err := w.RunOne(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			got := f.reload(t, b.ID)
+			if got.Status != models.BuildFailed || got.Error != tc.want {
+				t.Fatalf("build = %s %q, want failed %q", got.Status, got.Error, tc.want)
+			}
+			if tc.mustNotSay != "" && strings.Contains(got.Error, tc.mustNotSay) {
+				t.Fatalf("reason leaks %q", tc.mustNotSay)
+			}
+		})
+	}
+}
+
+func (f *fakeImages) Sweep(context.Context, builder.LiveFunc) error { return nil }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/AnkitSinha0/forgeops/internal/config"
 	"github.com/AnkitSinha0/forgeops/internal/database"
@@ -16,10 +17,12 @@ import (
 	"github.com/AnkitSinha0/forgeops/internal/health"
 	"github.com/AnkitSinha0/forgeops/internal/httpserver"
 	"github.com/AnkitSinha0/forgeops/internal/migrations"
+	"github.com/AnkitSinha0/forgeops/internal/queue"
 	"github.com/AnkitSinha0/forgeops/internal/repositories"
 	"github.com/AnkitSinha0/forgeops/internal/secrets"
 	"github.com/AnkitSinha0/forgeops/internal/services"
 	"github.com/AnkitSinha0/forgeops/pkg/logger"
+	"go.uber.org/zap"
 )
 
 const serviceName = "controlplane"
@@ -97,9 +100,27 @@ func run() error {
 		Projects:    services.NewProjectService(projects, keys),
 		EnvVars:     services.NewEnvVarService(projects, repositories.NewEnvVarRepository(db), keys),
 		Deployments: services.NewDeploymentService(projects, repositories.NewDeploymentRepository(db)),
-		Webhooks:    services.NewWebhookService(projects, repositories.NewBuildRepository(db), keys),
+		Webhooks: services.NewWebhookService(projects, repositories.NewBuildRepository(db), keys).
+			WithNotifier(doorbellNotifier{bell: queue.NewDoorbell(rdb), log: log}),
 	})
 
 	srv := httpserver.New(cfg.ControlPlane.Addr, r)
 	return httpserver.Serve(ctx, "api", srv, cfg.App.ShutdownTimeout, log)
+}
+
+// doorbellNotifier rings the executors' doorbell when a webhook queues a build. The
+// ring gets its own short deadline: a slow Redis must not hold up the webhook
+// response, which GitHub gives 10 seconds. A failure is only logged; the build is
+// already queued in Postgres and the executor's fallback poll will find it.
+type doorbellNotifier struct {
+	bell *queue.Doorbell
+	log  *zap.Logger
+}
+
+func (n doorbellNotifier) BuildQueued(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if err := n.bell.Ring(ctx); err != nil {
+		n.log.Warn("ringing the build doorbell failed; the executor's fallback poll will pick the build up", zap.Error(err))
+	}
 }

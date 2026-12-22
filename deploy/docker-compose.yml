@@ -64,7 +64,41 @@ services:
       timeout: 5s
       retries: 5
 
+  # The OCI registry builds push images and build cache to (Phase 4). It sits on the
+  # build network only and publishes no port:
+  #   - build daemons reach it there by name (registry:5000);
+  #   - a tenant's RUN step shares its daemon's network, so it can reach the registry
+  #     too, which is why it requires a password (htpasswd, bcrypt). The executor holds
+  #     the password and hands it to BuildKit over the build session; no build step
+  #     ever sees it. Measured: an unauthenticated request from a RUN step gets 401.
+  # DEV ONLY: the password in registry/htpasswd is forgeops-registry-dev, and HTTP
+  # carries it in clear on this private network. Production terminates TLS in front.
+  registry:
+    image: registry:3
+    environment:
+      REGISTRY_AUTH: htpasswd
+      REGISTRY_AUTH_HTPASSWD_REALM: forgeops
+      REGISTRY_AUTH_HTPASSWD_PATH: /auth/htpasswd
+      OTEL_TRACES_EXPORTER: none # the image defaults to sending traces to localhost:4318
+    volumes:
+      - ./registry/htpasswd:/auth/htpasswd:ro
+      - registry_data:/var/lib/registry
+    networks:
+      - build
+
+networks:
+  default: {}
+  # Build daemons (one per build, started by the executor) join this network, and so
+  # does every step they run (rootless BuildKit always runs steps on the daemon's
+  # network). It holds the registry and nothing else. Measured on Docker 29: a
+  # container on this network still reaches *published* ports of containers on
+  # other networks by IP (Postgres, Redis), so dev ports here are published on
+  # 127.0.0.1 and an egress policy for builds is Phase 6 (DECISIONS.md 2026-12-21).
+  build:
+    name: forgeops-build
+
 volumes:
   postgres_data:
   redis_data:
   minio_data:
+  registry_data:

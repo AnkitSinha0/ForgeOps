@@ -49,7 +49,20 @@ type ExecutorConfig struct {
 	// WorkspaceDir holds one directory per build while it is cloned. The executor owns
 	// it: everything in it is deleted at boot. Each executor needs its own.
 	WorkspaceDir string
-	PollInterval time.Duration // how often to look for queued builds (Phase 4: a Redis queue)
+	PollInterval time.Duration // fallback: how long to wait for the Redis doorbell before claiming anyway
+
+	// The registry builds push to, as build daemons reach it on the build network.
+	Registry         string
+	RegistryUser     string
+	RegistryPassword string // secret, never defaulted; only the executor needs it
+	RegistryInsecure bool   // plain HTTP; refused in production
+	// Per-build sandbox: the network build daemons join, the daemon image, and the
+	// limits one build (daemon and steps together) gets.
+	BuildNetwork     string
+	BuildDaemonImage string
+	BuildTimeout     time.Duration
+	BuildMemoryMB    int64
+	BuildCPUs        float64
 }
 
 type RouterConfig struct {
@@ -91,7 +104,15 @@ func Load() (*Config, error) {
 	v.SetDefault("controlplane.addr", ":8080")
 	v.SetDefault("executor.ops_addr", ":8081")
 	v.SetDefault("executor.workspace_dir", filepath.Join(os.TempDir(), "forgeops-workspaces"))
-	v.SetDefault("executor.poll_interval", "2s")
+	v.SetDefault("executor.poll_interval", "30s")
+	v.SetDefault("executor.registry", "registry:5000")
+	v.SetDefault("executor.registry_user", "forgeops")
+	v.SetDefault("executor.registry_insecure", false)
+	v.SetDefault("executor.build_network", "forgeops-build")
+	v.SetDefault("executor.build_daemon_image", "moby/buildkit:v0.35.2-rootless")
+	v.SetDefault("executor.build_timeout", "15m")
+	v.SetDefault("executor.build_memory_mb", 2048)
+	v.SetDefault("executor.build_cpus", 2)
 	v.SetDefault("router.addr", ":8000")
 	v.SetDefault("router.ops_addr", ":8082")
 	v.SetDefault("database.max_open_conns", 25)
@@ -112,6 +133,16 @@ func Load() (*Config, error) {
 			OpsAddr:      v.GetString("executor.ops_addr"),
 			WorkspaceDir: v.GetString("executor.workspace_dir"),
 			PollInterval: v.GetDuration("executor.poll_interval"),
+
+			Registry:         v.GetString("executor.registry"),
+			RegistryUser:     v.GetString("executor.registry_user"),
+			RegistryPassword: v.GetString("executor.registry_password"),
+			RegistryInsecure: v.GetBool("executor.registry_insecure"),
+			BuildNetwork:     v.GetString("executor.build_network"),
+			BuildDaemonImage: v.GetString("executor.build_daemon_image"),
+			BuildTimeout:     v.GetDuration("executor.build_timeout"),
+			BuildMemoryMB:    v.GetInt64("executor.build_memory_mb"),
+			BuildCPUs:        v.GetFloat64("executor.build_cpus"),
 		},
 		Router: RouterConfig{
 			Addr:    v.GetString("router.addr"),
@@ -147,6 +178,9 @@ func Load() (*Config, error) {
 	if !filepath.IsAbs(cfg.Executor.WorkspaceDir) {
 		return nil, fmt.Errorf("EXECUTOR_WORKSPACE_DIR must be an absolute path, got %q", cfg.Executor.WorkspaceDir)
 	}
+	if err := cfg.Executor.checkBuild(); err != nil {
+		return nil, err
+	}
 	if err := cfg.Database.check(); err != nil {
 		return nil, err
 	}
@@ -174,15 +208,36 @@ func (d DatabaseConfig) check() error {
 	return nil
 }
 
-// checkProduction refuses the two local-dev shortcuts that must never reach a real
-// deployment: Postgres without TLS, and Redis without a password. (Errors name the
-// setting, never its value: the DSN holds a password.)
+// checkBuild range-checks the build limits. A build with no memory or time limit is
+// exactly what the limits exist to stop, so zero is refused, not read as "none".
+func (e ExecutorConfig) checkBuild() error {
+	if e.BuildTimeout < time.Minute || e.BuildTimeout > 2*time.Hour {
+		return fmt.Errorf("EXECUTOR_BUILD_TIMEOUT must be between 1m and 2h, got %s", e.BuildTimeout)
+	}
+	if e.BuildMemoryMB < 256 || e.BuildMemoryMB > 64<<10 {
+		return fmt.Errorf("EXECUTOR_BUILD_MEMORY_MB must be between 256 and 65536, got %d", e.BuildMemoryMB)
+	}
+	if e.BuildCPUs < 0.5 || e.BuildCPUs > 64 {
+		return fmt.Errorf("EXECUTOR_BUILD_CPUS must be between 0.5 and 64, got %g", e.BuildCPUs)
+	}
+	if e.Registry == "" || e.BuildNetwork == "" || e.BuildDaemonImage == "" {
+		return errors.New("EXECUTOR_REGISTRY, EXECUTOR_BUILD_NETWORK and EXECUTOR_BUILD_DAEMON_IMAGE must not be empty")
+	}
+	return nil
+}
+
+// checkProduction refuses the local-dev shortcuts that must never reach a real
+// deployment: Postgres without TLS, Redis without a password, and a registry over
+// plain HTTP. (Errors name the setting, never its value: the DSN holds a password.)
 func (c *Config) checkProduction() error {
 	if strings.Contains(strings.ToLower(c.Database.DSN), "sslmode=disable") {
 		return errors.New("APP_ENV=production: DATABASE_DSN must not use sslmode=disable; use sslmode=verify-full")
 	}
 	if c.Redis.Password == "" {
 		return errors.New("APP_ENV=production: REDIS_PASSWORD is required")
+	}
+	if c.Executor.RegistryInsecure {
+		return errors.New("APP_ENV=production: EXECUTOR_REGISTRY_INSECURE must be false; serve the registry over TLS")
 	}
 	return nil
 }

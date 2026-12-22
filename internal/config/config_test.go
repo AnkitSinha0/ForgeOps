@@ -45,7 +45,36 @@ func TestProductionRefusesDevDefaults(t *testing.T) {
 	}
 
 	t.Setenv("REDIS_PASSWORD", "s3cret")
+	t.Setenv("EXECUTOR_REGISTRY_INSECURE", "true")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "EXECUTOR_REGISTRY_INSECURE") {
+		t.Fatalf("plain-HTTP registry in production: err = %v", err)
+	}
+
+	t.Setenv("EXECUTOR_REGISTRY_INSECURE", "false")
 	if _, err := Load(); err != nil {
 		t.Fatalf("a proper production config was refused: %v", err)
+	}
+}
+
+// A build without a real memory or time limit is what the limits exist to stop.
+func TestBuildLimitsAreRangeChecked(t *testing.T) {
+	for _, c := range []struct{ key, value string }{
+		{"EXECUTOR_BUILD_TIMEOUT", "0s"},
+		{"EXECUTOR_BUILD_TIMEOUT", "3h"},
+		{"EXECUTOR_BUILD_MEMORY_MB", "0"},
+		{"EXECUTOR_BUILD_MEMORY_MB", "100"},
+		{"EXECUTOR_BUILD_CPUS", "0"},
+		// (An empty EXECUTOR_BUILD_NETWORK can't be tested here: viper treats an empty
+		// variable as unset and uses the default, which is the safe outcome anyway.)
+	} {
+		t.Run(c.key+"="+c.value, func(t *testing.T) {
+			t.Setenv(c.key, c.value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "EXECUTOR_") {
+				t.Fatalf("%s=%q loaded: err = %v", c.key, c.value, err)
+			}
+		})
+	}
+	if _, err := Load(); err != nil {
+		t.Fatalf("the defaults were refused: %v", err)
 	}
 }

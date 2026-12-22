@@ -139,3 +139,28 @@
 - Make `make test-db` safe for `-race` in Linux (`-p 1` or a higher `max_connections`).
 
 **DECISIONS.md entries that mattered most:** the spooled pack check (the only high finding, and a fix with numbers), and rejecting "supersede older queued builds", which would have been wrong because GitHub doesn't guarantee delivery order.
+
+## Phase 4 — Build executor (2026-12-21)
+
+**Intended:** a push becomes an image in a registry. Redis replaces the 2 s Postgres poll, the claim survives a dead executor and stops one tenant's backlog from blocking the rest (Phase 3 audit A1, A2), and each build gets a time limit, a memory limit and no platform secrets.
+
+**Went well**
+- Deliverable met with the real binaries on `sindresorhus/is`: cold 134.3 s median (n=4), warm 10.7 s median (n=4), the same image digest cold and warm. Webhook to claim: 14 ms.
+- Crash recovery proven live: executor killed mid-build, a fresh one reaped the build after 60 s and finished it on attempt 2.
+- Experiments before code: the network probe, the OOM behaviour, `dial-stdio`, registry auth over HTTP were all measured in throwaway containers before the builder existed, which is how the build-network finding was found before any tenant code ran.
+- Every API used was read in the module source first (go-redis BLPOP, BuildKit `client.New`, `SolveOpt`, moby exec streams, docker/cli `parseSystemPaths`).
+
+**Went wrong / surprised us**
+- **Build networks reach other containers' published ports by IP**, Postgres included (Docker 29.3.1). Accepted for Phase 4 with the probe recorded; Phase 6's egress policy owns it.
+- **The end-to-end secrets test didn't guard the line it was named for.** A mutation leaking SECRETS_KEYS into the daemon passed, because BuildKit doesn't pass its own environment to steps. A unit test on the create request now guards the first layer.
+- My first sweep removed every build daemon at startup, which would kill another executor's builds on the same host. Changed to ask the database before commit.
+- Four errors only a real run could show: GORM's `@now::timestamptz`, `systempaths=unconfined` being a CLI-only flag, a nil `FrontendAttrs` panicking inside BuildKit, and gRPC delivering the deadline before the local timer (a flaky timeout test, 1 in 2).
+- Two claims I wrote and had to take back: the BLPOP rounding was the client's, not old Redis versions'; and "docker build ignores per-build memory limits under BuildKit" was never verified, so it was removed from DECISIONS and the JIT file.
+
+**Would change**
+- Run mutation checks on security tests the moment they go green, not at the end: the secrets gap would have been found an hour earlier.
+- Put "how many executors share a host" in the brief's danger zones; it changes cleanup logic.
+
+**Predictions I got wrong:** none to review. There's no `Phase4.predict.md`; the author started the phase without answering the brief.
+
+**DECISIONS.md entries that mattered most:** the doorbell over Streams (it is what made fairness possible), and the build-network finding (the most important thing Phase 6 now has to fix).
