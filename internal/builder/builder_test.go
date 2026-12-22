@@ -178,3 +178,48 @@ func TestSweepKeepsLiveAttempts(t *testing.T) {
 		t.Fatalf("live attempt's daemon: %d found (err %v), want 1", len(list.Items), err)
 	}
 }
+
+// samples are the smallest project each template accepts (they all built in Phase 4).
+var samples = map[string]map[string]string{
+	"go": {"go.mod": "module example.com/hello\n\ngo 1.26\n",
+		"main.go": "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"hello\") }\n"},
+	"static": {"index.html": "<h1>hi</h1>\n"},
+	"npm": {"package.json": nodePackage("npm"),
+		"package-lock.json": `{"name":"s","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"s","version":"1.0.0"}}}`},
+	"pnpm": {"package.json": nodePackage("pnpm"),
+		"pnpm-lock.yaml": "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {}\n"},
+	"yarn": {"package.json": nodePackage("yarn"), "yarn.lock": ""},
+	"bun":  {"package.json": nodePackage("bun")},
+}
+
+func nodePackage(pm string) string {
+	return `{"name":"s","version":"1.0.0","private":true,"scripts":{"build":"node -e \"require('fs').writeFileSync('built.txt','ok')\"","start":"node -e 1"}}`
+}
+
+// Every template builds for real, patch step included, and pushes an image pinned by
+// digest. Run with -v to get the image references (SECURITY_TESTING.md 7 scans them).
+func TestEveryTemplateBuilds(t *testing.T) {
+	b, dc := newTestBuilder(t, Config{})
+	for name, s := range allStrategies {
+		work := t.TempDir()
+		src := filepath.Join(work, "src")
+		if err := os.MkdirAll(src, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for f, content := range samples[name] {
+			write(t, filepath.Join(src, f), content)
+		}
+		job := Job{BuildID: uuid.New(), TenantID: uuid.New(), ProjectID: uuid.New(), Attempt: 1,
+			Src: src, Work: work, Strategy: s}
+		ref, err := b.Build(context.Background(), job)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if !digestRef.MatchString(ref) {
+			t.Errorf("%s: image ref %q", name, ref)
+		}
+		t.Logf("%s built: %s", name, ref)
+		noDaemonLeft(t, dc, job.BuildID)
+	}
+}

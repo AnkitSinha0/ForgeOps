@@ -1,0 +1,8 @@
+# Findings gitleaks reports that are not secrets. One fingerprint per line
+# (commit:file:rule:line), so the same string anywhere else is still reported.
+#
+# internal/secrets/secrets_test.go:102 is base64("secret-key-material"), a fake key
+# that TestParseRejectsBadConfigWithoutEchoingKeys uses to check that keyring errors
+# never echo key text. Checked 2026-12-23.
+f85ea24a2efa243fbd61be3d064e8266d60e6a08:internal/secrets/secrets_test.go:generic-api-key:102
+9c5d849f9b60aed1c59d4a07fcce94f285352a36:internal/secrets/secrets_test.go:generic-api-key:102

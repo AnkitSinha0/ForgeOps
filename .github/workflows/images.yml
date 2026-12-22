@@ -1,0 +1,79 @@
+# Vulnerability scan of the images ForgeOps ships. (No config scan: Trivy has no
+# docker-compose scanner; checked 2026-12-23, it reports deploy/ as "Not scanned".)
+# On changes to images, templates or compose, and weekly (new CVEs appear in unchanged
+# images). SECURITY_TESTING.md check 7.
+#
+# Shipped images fail the job on a HIGH or CRITICAL vulnerability that has a fix,
+# except the upstream-only ones listed (with an expiry) in .trivyignore.yaml. Alpine
+# bases are scanned the way tenants get them: with the templates' `apk upgrade` patch
+# step applied (internal/builder/dockerfile.go). Dev-stack images only report.
+name: images
+
+on:
+  push:
+    branches: [main]
+    paths: ["deploy/**", "internal/builder/**", "internal/config/**", ".trivyignore.yaml", ".github/workflows/images.yml"]
+  pull_request:
+    paths: ["deploy/**", "internal/builder/**", "internal/config/**", ".trivyignore.yaml", ".github/workflows/images.yml"]
+  schedule:
+    - cron: "41 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  shipped:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Build templates; patched like the generated Dockerfiles patch them.
+          - { image: "node:24-alpine", patch: "root" }
+          - { image: "oven/bun:1.3-alpine", patch: "root" }
+          - { image: "golang:1.26.12-alpine", patch: "root" }
+          - { image: "nginxinc/nginx-unprivileged:1.29-alpine", patch: "nginx" }
+          - { image: "gcr.io/distroless/static-debian12:nonroot", patch: "" }
+          # The build daemon (internal/config/config.go default), as shipped.
+          - { image: "moby/buildkit:v0.35.2-rootless", patch: "" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Apply the templates' patch step
+        if: matrix.patch != ''
+        env:
+          IMAGE: ${{ matrix.image }}
+          RUN_AS: ${{ matrix.patch }}
+        run: |
+          printf 'FROM %s\nUSER root\nRUN apk upgrade --no-cache\nUSER %s\n' "$IMAGE" "$RUN_AS" \
+            | docker build -t scan-target -
+      - name: Use the image as shipped
+        if: matrix.patch == ''
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: docker pull "$IMAGE" && docker tag "$IMAGE" scan-target
+      - name: Trivy image scan
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:/src:ro" \
+            aquasec/trivy:0.77.0 image --severity HIGH,CRITICAL --ignore-unfixed \
+            --ignorefile /src/.trivyignore.yaml --exit-code 1 --no-progress scan-target
+
+  dev-stack:
+    # deploy/docker-compose.yml runs these on a developer's machine only; production uses
+    # managed services (Phase 14). Findings are shown, but don't fail the job.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["registry:3", "postgres:17-alpine", "redis:7-alpine"]
+    steps:
+      - name: Trivy image scan (report only)
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm aquasec/trivy:0.77.0 image --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 0 --no-progress "$IMAGE"
+

@@ -194,7 +194,7 @@ func (b *Builder) Build(ctx context.Context, job Job) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.cfg.Timeout)
 	defer cancel()
 
-	dockerfile, err := Dockerfile(job.Strategy)
+	dockerfile, err := Dockerfile(job.Strategy, PatchWeek(time.Now()))
 	if err != nil {
 		return "", err
 	}

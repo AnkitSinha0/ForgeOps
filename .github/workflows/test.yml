@@ -1,0 +1,61 @@
+# Tests, race detector, static analysis and dependency vulnerabilities, on every push
+# to main and every pull request. SECURITY_TESTING.md checks 1-4 and 14 (go mod verify).
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: forgeops
+          POSTGRES_PASSWORD: forgeops # CI-only throwaway database
+          POSTGRES_DB: forgeops
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U forgeops -d forgeops"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      TEST_DATABASE_DSN: postgres://forgeops:forgeops@localhost:5432/forgeops?sslmode=disable
+      TEST_REDIS_ADDR: localhost:6379
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Modules match go.sum
+        run: go mod verify
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
+      - name: go vet
+        run: go vet ./...
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: gosec
+        run: go run github.com/securego/gosec/v2/cmd/gosec@v2.31.0 -quiet ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      # -p 1: packages in parallel exceed Postgres's default 100 connections.
+      # Fuzz targets run their seed corpus as ordinary tests here.
+      - name: Tests with the race detector
+        run: go test -race -p 1 -count=1 -shuffle=on ./...
