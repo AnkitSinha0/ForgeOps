@@ -287,6 +287,7 @@ func TestRunOneBuildFailureReasons(t *testing.T) {
 			"the build failed:\nnpm ERR! missing script", ""},
 		"time limit":   {builder.ErrTimeout, builder.ErrTimeout.Error(), ""},
 		"memory limit": {builder.ErrOutOfMemory, builder.ErrOutOfMemory.Error(), ""},
+		"disk limit":   {builder.ErrDiskLimit, builder.ErrDiskLimit.Error(), ""},
 		"docker down": {errors.New("Cannot connect to the Docker daemon at unix:///var/run/docker.sock"),
 			"internal error: the build could not run", "docker.sock"},
 	}

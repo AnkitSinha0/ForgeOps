@@ -78,3 +78,17 @@ func TestBuildLimitsAreRangeChecked(t *testing.T) {
 		t.Fatalf("the defaults were refused: %v", err)
 	}
 }
+
+// L3 (Phase 4 audit): rootless BuildKit runs every build step on its daemon's network.
+// "host" would put tenant steps on the machine's own network, next to every local
+// service; "none" would break every build. Both are refused.
+func TestBuildNetworkCannotBeHostOrNone(t *testing.T) {
+	for _, n := range []string{"host", "HOST", "none"} {
+		t.Run(n, func(t *testing.T) {
+			t.Setenv("EXECUTOR_BUILD_NETWORK", n)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "EXECUTOR_BUILD_NETWORK") {
+				t.Fatalf("EXECUTOR_BUILD_NETWORK=%s loaded: err = %v", n, err)
+			}
+		})
+	}
+}

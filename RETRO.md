@@ -164,3 +164,22 @@
 **Predictions I got wrong:** none to review. There's no `Phase4.predict.md`; the author started the phase without answering the brief.
 
 **DECISIONS.md entries that mattered most:** the doorbell over Streams (it is what made fairness possible), and the build-network finding (the most important thing Phase 6 now has to fix).
+
+## Security audit of Phase 4 (2026-12-23)
+
+**Intended:** the line-by-line audit Phase 4 hadn't had, before Phase 5 deploys what it builds. Scope: builder, worker lease, queue, config, migration 0005 (`753d29d..becbe0d`).
+
+**How:** read every line of the production code, then proved each suspicion with a throwaway probe on a real build daemon before calling it a finding, tests seen red, fixes, mutation checks.
+
+**Went well**
+- Measuring first separated real findings from guesses: the log-memory suspicion turned out bounded by BuildKit itself (466,990 bytes for a 50 MB line), so it stayed low; the disk and volume ones turned out worse than suspected.
+- The mutation check on the watchdog proved a design choice, not just a line: as the daemon's own user, `du` missed 3 GiB hidden in a 0700 directory.
+
+**Went wrong / surprised us**
+- **Every build leaked its full data on disk** (H1): an image-level `VOLUME` nobody had looked at. Phase 4's "no daemon left behind" check counted containers, not their volumes, so it passed while 3 GB stayed behind per probe.
+- **Disk was the one resource without a limit** (H2), on the disk Postgres shares. Phase 4's brief listed time and memory; nobody asked about disk.
+- Docker Hub's anonymous limit makes one tenant able to stop every build for an hour (M1).
+
+**Would change**
+- For every resource a tenant's code can consume, list it in the brief with its limit: CPU, memory, PIDs, disk, time, network, and third-party quotas.
+- A cleanup check counts everything a component creates (volumes, networks), not only the component.

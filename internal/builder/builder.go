@@ -23,9 +23,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/docker/cli/cli/config/types"
@@ -64,15 +66,21 @@ type Config struct {
 	NanoCPUs    int64
 	Pids        int64
 	Timeout     time.Duration
+	// DiskBytes bounds what one build may write (its daemon's BuildKit state, which
+	// holds every layer the build makes). DiskCheckEvery is how often it is measured.
+	DiskBytes      int64
+	DiskCheckEvery time.Duration
 }
 
 const (
-	DefaultDaemonImage = "moby/buildkit:v0.35.2-rootless"
-	DefaultNetwork     = "forgeops-build"
-	defaultMemory      = 2 << 30 // 2 GiB
-	defaultNanoCPUs    = 2e9     // 2 CPUs
-	defaultPids        = 2048
-	defaultTimeout     = 15 * time.Minute
+	DefaultDaemonImage    = "moby/buildkit:v0.35.2-rootless"
+	DefaultNetwork        = "forgeops-build"
+	defaultMemory         = 2 << 30 // 2 GiB
+	defaultNanoCPUs       = 2e9     // 2 CPUs
+	defaultPids           = 2048
+	defaultTimeout        = 15 * time.Minute
+	defaultDisk           = 10 << 30 // 10 GiB
+	defaultDiskCheckEvery = 5 * time.Second
 	// daemonReadyTimeout bounds how long a fresh daemon may take to answer.
 	daemonReadyTimeout = 30 * time.Second
 	// logTail is how many lines of build output are kept for a failure reason.
@@ -98,6 +106,12 @@ func (c Config) withDefaults() Config {
 	if c.Timeout <= 0 {
 		c.Timeout = defaultTimeout
 	}
+	if c.DiskBytes <= 0 {
+		c.DiskBytes = defaultDisk
+	}
+	if c.DiskCheckEvery <= 0 {
+		c.DiskCheckEvery = defaultDiskCheckEvery
+	}
 	return c
 }
 
@@ -118,6 +132,7 @@ type Job struct {
 var (
 	ErrTimeout     = errors.New("the build took longer than its time limit")
 	ErrOutOfMemory = errors.New("the build ran out of memory")
+	ErrDiskLimit   = errors.New("the build wrote more than its disk limit")
 )
 
 // BuildError is a build that ran and failed in the tenant's own steps. Tail is the
@@ -212,11 +227,28 @@ func (b *Builder) Build(ctx context.Context, job Job) (string, error) {
 	}
 	defer b.removeDaemon(id)
 
-	ref, err := b.solve(ctx, id, job, dfDir)
+	// The disk watchdog stops the solve when the build's state grows past DiskBytes.
+	solveCtx, stopSolve := context.WithCancel(ctx)
+	defer stopSolve()
+	var overDisk atomic.Bool
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		b.watchDisk(solveCtx, id, func() { overDisk.Store(true); stopSolve() })
+	}()
+	ref, err := b.solve(solveCtx, id, job, dfDir)
+	stopSolve()
+	<-watched
+
+	// Classify: the disk limit, the deadline, the memory limit, then the tenant's own
+	// failure. A build that went over its disk limit fails even if the solve finished
+	// first: the limit is the rule, not a race.
+	if overDisk.Load() {
+		return "", ErrDiskLimit
+	}
 	if err == nil {
 		return ref, nil
 	}
-	// Classify: the deadline, then the memory limit, then the tenant's own failure.
 	if timedOut(ctx, err) {
 		return "", ErrTimeout
 	}
@@ -276,12 +308,18 @@ func (b *Builder) startDaemon(ctx context.Context, buildID uuid.UUID, attempt in
 	return created.ID, nil
 }
 
-// removeDaemon force-removes the daemon (killing it if it still runs). It uses its
-// own context: it must run even when the build's context has expired.
+// removeDaemon force-removes the daemon (killing it if it still runs), and its
+// volumes. It uses its own context: it must run even when the build's context has
+// expired.
+//
+// RemoveVolumes matters: the BuildKit image declares a VOLUME for its state
+// (/home/user/.local/share/buildkit), so Docker gives every daemon an anonymous volume
+// holding every layer the build wrote. Without it, each build's data stayed on the
+// shared disk for good (Phase 4 audit, H1: one probe build left 3.2 GB behind).
 func (b *Builder) removeDaemon(id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if _, err := b.docker.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true}); err != nil {
+	if _, err := b.docker.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); err != nil {
 		b.log.Error("removing build daemon", zap.String("container", id), zap.Error(err))
 	}
 }
@@ -401,11 +439,7 @@ func (b *Builder) solve(ctx context.Context, daemonID string, job Job, dfDir str
 		}
 		return "", &BuildError{Tail: tail.String(), Err: err}
 	}
-	digest := res.ExporterResponse[exptypes.ExporterImageDigestKey]
-	if !strings.HasPrefix(digest, "sha256:") {
-		return "", fmt.Errorf("the build pushed no image digest (got %q)", digest)
-	}
-	return repo + "@" + digest, nil
+	return imageRef(repo, res.ExporterResponse[exptypes.ExporterImageDigestKey])
 }
 
 // registryAuth answers the daemon's credential requests, for the platform registry only.
@@ -487,12 +521,24 @@ func (c *execConn) Close() error {
 	return c.Conn.Close()
 }
 
-// tail keeps the last n lines written to it.
+// The tail's bounds. The tenant's output becomes the stored failure reason (cut at
+// 4096 bytes by the repository, from the start) and a line in the executor's log, so
+// it is kept small here and cut from the front: the error is at the end. Before the
+// Phase 4 audit (L1) a 50 MB line arrived as a 466,990-byte reason of 'a's.
+const (
+	maxLineBytes = 512
+	maxTailBytes = 3500
+	lineCut      = " [line cut]"
+	earlierCut   = "[earlier output cut]\n"
+)
+
+// tail keeps the last n lines written to it, each at most maxLineBytes.
 type tail struct {
 	mu    sync.Mutex
 	n     int
 	lines []string
-	part  string
+	part  []byte // the line being written, at most maxLineBytes
+	cut   bool   // part lost bytes past maxLineBytes
 }
 
 func newTail(n int) *tail { return &tail{n: n} }
@@ -500,22 +546,50 @@ func newTail(n int) *tail { return &tail{n: n} }
 func (t *tail) Write(p []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	parts := strings.Split(t.part+string(p), "\n")
-	t.part = parts[len(parts)-1]
-	t.lines = append(t.lines, parts[:len(parts)-1]...)
-	if over := len(t.lines) - t.n; over > 0 {
-		t.lines = t.lines[over:]
+	for len(p) > 0 {
+		chunk, rest, newline := bytes.Cut(p, []byte("\n"))
+		room := maxLineBytes - len(t.part)
+		if len(chunk) > room {
+			chunk, t.cut = chunk[:room], true
+		}
+		t.part = append(t.part, chunk...)
+		if !newline {
+			return
+		}
+		t.lines = append(t.lines, t.line())
+		t.part, t.cut = t.part[:0], false
+		if len(t.lines) > t.n {
+			t.lines = t.lines[1:]
+		}
+		p = rest
 	}
+}
+
+// line is the current part as text: a rune cut in half at the byte limit is dropped.
+func (t *tail) line() string {
+	s := strings.ToValidUTF8(string(t.part), "")
+	if t.cut {
+		s += lineCut
+	}
+	return s
 }
 
 func (t *tail) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := strings.Join(t.lines, "\n")
-	if t.part != "" {
-		out += "\n" + t.part
+	lines := t.lines
+	if len(t.part) > 0 {
+		lines = append(lines[:len(lines):len(lines)], t.line())
 	}
-	return strings.TrimSpace(out)
+	out := strings.TrimSpace(strings.Join(lines, "\n"))
+	if len(out) > maxTailBytes {
+		out = out[len(out)-maxTailBytes:]
+		if i := strings.IndexByte(out, '\n'); i >= 0 {
+			out = out[i+1:] // start at a whole line
+		}
+		out = earlierCut + out
+	}
+	return out
 }
 
 // deadlineSlack: how close to the deadline a failure still counts as the deadline.
@@ -531,4 +605,89 @@ func timedOut(ctx context.Context, err error) bool {
 	}
 	dl, ok := ctx.Deadline()
 	return ok && time.Until(dl) < deadlineSlack
+}
+
+var digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// imageRef is the reference stored for a pushed image, and later pulled to deploy it.
+// The digest comes from the build daemon, the process that also runs the tenant's
+// steps, so it is checked to be exactly a sha256 digest (Phase 4 audit, L2): anything
+// else would reach the deployer as part of an image reference.
+func imageRef(repo, digest string) (string, error) {
+	if !digestPattern.MatchString(digest) {
+		return "", fmt.Errorf("the build pushed no valid image digest (got %q)", digest)
+	}
+	return repo + "@" + digest, nil
+}
+
+// stateDir is where rootless BuildKit keeps everything a build writes: the image's
+// VOLUME, and so the daemon's own anonymous volume.
+const stateDir = "/home/user/.local/share/buildkit"
+
+// watchDisk measures the build's state every DiskCheckEvery and calls over once it is
+// larger than DiskBytes. Docker can't cap a container's disk use on most hosts (size
+// limits need overlay2 on XFS with project quotas), so the executor measures instead.
+// The build can overshoot by what it writes in one interval (about 1 GB at the 214 MB/s
+// measured in the audit, with the default 5 s), which the limit has to allow for.
+func (b *Builder) watchDisk(ctx context.Context, id string, over func()) {
+	t := time.NewTicker(b.cfg.DiskCheckEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		used, err := b.diskUsed(ctx, id)
+		if err != nil {
+			if ctx.Err() == nil {
+				b.log.Warn("measuring build disk use", zap.String("container", id), zap.Error(err))
+			}
+			continue
+		}
+		if used > b.cfg.DiskBytes {
+			b.log.Warn("build over its disk limit", zap.String("container", id),
+				zap.Int64("used_bytes", used), zap.Int64("limit_bytes", b.cfg.DiskBytes))
+			over()
+			return
+		}
+	}
+}
+
+// diskUsed runs du in the daemon's container. As root: a tenant's step could make a
+// directory unreadable to the daemon's own user and hide what it wrote inside it.
+func (b *Builder) diskUsed(ctx context.Context, id string) (int64, error) {
+	ex, err := b.docker.ExecCreate(ctx, id, client.ExecCreateOptions{
+		User: "0", Cmd: []string{"du", "-sk", stateDir}, AttachStdout: true, AttachStderr: true,
+	})
+	if err != nil {
+		return 0, err
+	}
+	att, err := b.docker.ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
+	if err != nil {
+		return 0, err
+	}
+	defer att.Close()
+	stop := context.AfterFunc(ctx, att.Close) // a cancelled build must not wait for du
+	defer stop()
+	var out bytes.Buffer
+	if mt, _ := att.MediaType(); mt == string(mobytypes.MediaTypeRawStream) {
+		_, err = io.Copy(&out, att.Reader)
+	} else {
+		_, err = stdcopy.StdCopy(&out, io.Discard, att.Reader)
+	}
+	if err != nil {
+		return 0, err
+	}
+	// "123456\t/home/user/.local/share/buildkit". du still prints a total when it
+	// couldn't read something; as root that doesn't happen.
+	fields := strings.Fields(out.String())
+	if len(fields) == 0 {
+		return 0, fmt.Errorf("du printed nothing")
+	}
+	kb, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("du printed %q", out.String())
+	}
+	return kb << 10, nil
 }
