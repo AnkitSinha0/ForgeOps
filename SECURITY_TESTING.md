@@ -121,7 +121,7 @@ go run honnef.co/go/tools/cmd/staticcheck@latest ./...
 go run github.com/securego/gosec/v2/cmd/gosec@latest -quiet -exclude-dir=tmp ./...
 ```
 - **Pass:** no output and exit 0 from each.
-- **Suppressions:** a `#nosec` needs a comment saying why.
+- **Suppressions:** a `#nosec` needs a comment saying why. The one today is in `internal/git/clone.go` (G301): checkout directories are 0755 because their modes travel into the image, where non-root runtime users must traverse them, and the workspace above them is 0700.
 
 ## 4. Dependency vulnerabilities (done)
 
