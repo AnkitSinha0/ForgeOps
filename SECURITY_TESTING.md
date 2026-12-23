@@ -19,12 +19,12 @@ Status: **done** = runs today; **planned** = not built yet.
 | 5 | Regression test seen red before each fix | `go test` | done | every security fix |
 | 6 | Secret scan of the full git history | gitleaks | done (2026-12-23) | every push (CI `secrets`) |
 | 7 | Container image scan | Trivy | done (2026-12-23) | every change to images or templates; weekly (CI `images`) |
-| 8 | Fuzz tests on untrusted input | Go fuzzing | planned | short run on every change; long run nightly |
+| 8 | Fuzz tests on untrusted input | Go fuzzing | done (2026-12-23), 9 targets | seeds on every change; long runs per phase |
 | 9 | Data-flow code scan | CodeQL | workflow written (2026-12-23); first results after the first push | every pull request; weekly |
 | 10 | Mutation testing | gremlins | planned | weekly, and after each phase |
 | 11 | Dynamic scan of the running API | OWASP ZAP baseline | planned | after each phase |
-| 12 | Tenant isolation matrix | Go tests | planned | every change |
-| 13 | Build network egress probe | Go test | planned | every change to the builder or network |
+| 12 | Tenant isolation matrix | Go tests | done (2026-12-23) | every change |
+| 13 | Build network egress probe | Go test | done (2026-12-23); skips on the known gap until Phase 6 | every change to the builder or network |
 | 14 | Supply chain | `go mod verify`, Syft, digest pinning | planned | every change to dependencies or images |
 | 15 | Run all of the above in CI | GitHub Actions | done for 1-4, 6, 7, 9 (2026-12-23) | every pull request |
 
@@ -174,7 +174,9 @@ docker run --rm -v "$PWD:/src" aquasec/trivy:latest config /src/deploy
 - **Config findings:** fixed, or recorded with a reason. For example, the dev compose file's public passwords are intended and documented.
 - **If a template base image has a fixable vulnerability:** bump the pinned version in `internal/builder/dockerfile.go`.
 
-## 8. Fuzz tests on untrusted input (planned)
+## 8. Fuzz tests on untrusted input (done)
+
+Result on 2026-12-23: 9 targets, 60 s each, about 38 million executions, no failure. Where possible the property is differential: symlink targets are checked against a separately written escape walker, hostnames against the database's own CHECK regex. Mutation check: with `checkSymlink` weakened, the fuzzer found an escaping target (`"0" -> "../00"`) in 2 s; that input is kept in `testdata/fuzz/` as a seed.
 
 Fuzzing feeds generated inputs to a function to find the cases nobody thinks to write by hand. The Phase 3 pack bomb was that kind of bug. Targets, each a `FuzzXxx` next to the code:
 
@@ -224,7 +226,9 @@ docker run --rm -t ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t http://host
 - **Pass:** no FAIL. Each WARN is fixed or recorded with a reason.
 - **Authenticated routes:** a second run with an API key header scans these.
 
-## 12. Tenant isolation matrix (planned)
+## 12. Tenant isolation matrix (done)
+
+In `internal/handlers/isolation_test.go`. A coverage guard walks the real router and fails when a route with an ID has no case, so a new endpoint can't ship without one. Result on 2026-12-23: no cross-tenant path. Mutation checks: removing a case fails the guard; dropping the tenant filter from `ProjectRepository.FindByID` fails the matrix on the three reads, while the writes stay 404 because each filters by tenant itself (defence in depth, confirmed).
 
 The property a multi-tenant platform must never lose: tenant B can't read, change or detect tenant A's resources. A table-driven test runs tenant B against every route, with each of tenant A's resource IDs:
 - **Every write path:** create, update, upsert, delete. The Phase 1 upsert bug passed tests that only tried inserts.
@@ -234,7 +238,9 @@ The property a multi-tenant platform must never lose: tenant B can't read, chang
 
 **Pass:** every case gives 404 (or the same 401 on the webhook route), and A's rows are unchanged afterwards.
 
-## 13. Build network egress probe (planned)
+## 13. Build network egress probe (done; the gap stays open until Phase 6)
+
+In `internal/builder/egress_test.go`. Result on 2026-12-23: by name and through the host's published ports, closed; the registry answers 401 without a password; Postgres and Redis are reachable by IP from a build step. The test skips naming them; `FORGEOPS_EGRESS_ENFORCED=1` (Phase 6) makes it fail.
 
 A build step must reach the internet and the registry, and nothing else the platform runs. The test starts a real build daemon on the build network and runs a step that tries:
 - the platform's databases and caches, by name and by IP;
