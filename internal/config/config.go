@@ -63,6 +63,7 @@ type ExecutorConfig struct {
 	BuildTimeout     time.Duration
 	BuildMemoryMB    int64
 	BuildCPUs        float64
+	BuildDiskMB      int64 // what one build may write; measured, see builder.watchDisk
 }
 
 type RouterConfig struct {
@@ -113,6 +114,7 @@ func Load() (*Config, error) {
 	v.SetDefault("executor.build_timeout", "15m")
 	v.SetDefault("executor.build_memory_mb", 2048)
 	v.SetDefault("executor.build_cpus", 2)
+	v.SetDefault("executor.build_disk_mb", 10240)
 	v.SetDefault("router.addr", ":8000")
 	v.SetDefault("router.ops_addr", ":8082")
 	v.SetDefault("database.max_open_conns", 25)
@@ -143,6 +145,7 @@ func Load() (*Config, error) {
 			BuildTimeout:     v.GetDuration("executor.build_timeout"),
 			BuildMemoryMB:    v.GetInt64("executor.build_memory_mb"),
 			BuildCPUs:        v.GetFloat64("executor.build_cpus"),
+			BuildDiskMB:      v.GetInt64("executor.build_disk_mb"),
 		},
 		Router: RouterConfig{
 			Addr:    v.GetString("router.addr"),
@@ -220,8 +223,17 @@ func (e ExecutorConfig) checkBuild() error {
 	if e.BuildCPUs < 0.5 || e.BuildCPUs > 64 {
 		return fmt.Errorf("EXECUTOR_BUILD_CPUS must be between 0.5 and 64, got %g", e.BuildCPUs)
 	}
+	if e.BuildDiskMB < 1024 || e.BuildDiskMB > 1<<20 {
+		return fmt.Errorf("EXECUTOR_BUILD_DISK_MB must be between 1024 and 1048576, got %d", e.BuildDiskMB)
+	}
 	if e.Registry == "" || e.BuildNetwork == "" || e.BuildDaemonImage == "" {
 		return errors.New("EXECUTOR_REGISTRY, EXECUTOR_BUILD_NETWORK and EXECUTOR_BUILD_DAEMON_IMAGE must not be empty")
+	}
+	// Rootless BuildKit runs every build step on its daemon's network. "host" would put
+	// tenant code on the machine's own network, next to every local service (Phase 4
+	// audit, L3); "none" would break every build.
+	if strings.EqualFold(e.BuildNetwork, "host") || strings.EqualFold(e.BuildNetwork, "none") {
+		return fmt.Errorf("EXECUTOR_BUILD_NETWORK must be a network of its own, not %q", e.BuildNetwork)
 	}
 	return nil
 }

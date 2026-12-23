@@ -120,9 +120,10 @@ FORGEOPS_NETWORK_TESTS=1 go test ./internal/git/ -count=1 -run TestCloneFromGitH
 - **Pass:** every package `ok`.
 - **Why `-p 1`:** run in parallel, the packages open more connections than Postgres's default limit of 100 (`FATAL: sorry, too many clients already`).
 - **Skipped without the env vars:** the queue tests (`TEST_REDIS_ADDR`), the builder tests (`FORGEOPS_DOCKER_TESTS`, which also need the registry from the compose file) and the GitHub clone test (`FORGEOPS_NETWORK_TESTS`).
-- **What the builder tests cover:** a build pushes an image by digest and platform secrets stay out (`TestBuildPushesAnImageAndKeepsSecretsOut`), the tenant sees its own failing output, the memory limit and the time limit are reported as such, the sweep keeps live daemons, every template builds (`TestEveryTemplateBuilds`), and the egress probe (13). No build daemon may be left afterwards:
+- **What the builder tests cover:** a build pushes an image by digest and platform secrets stay out (`TestBuildPushesAnImageAndKeepsSecretsOut`), the tenant sees its own failing output, the memory limit and the time limit are reported as such, the disk limit stops a build and can't be dodged with a 0700 directory, a daemon's volume goes with it, the sweep keeps live daemons, every template builds (`TestEveryTemplateBuilds`), and the egress probe (13). No build daemon, and none of their volumes, may be left afterwards (counting containers alone missed audit finding H1, a volume per build):
 ```bash
 docker ps -a --filter label=forgeops.role=build-daemon --format '{{.Names}}' | wc -l    # 0
+docker volume ls -q -f dangling=true | wc -l          # the same number before and after the run
 ```
 
 ## 2. Race detector (done)
@@ -194,6 +195,8 @@ Mutation checks run so far, each with the test that must fail:
 | `checkSymlink` misses one escape form | `FuzzCheckPathAndSymlink`, in 2 s: `"0" -> "../00"` |
 | one route removed from the isolation table | `TestIsolationMatrixCoversEveryRoute` |
 | tenant filter dropped from `ProjectRepository.FindByID` | `TestTenantIsolationMatrix` (3 reads; the writes still 404: they filter by tenant themselves) |
+| disk watchdog runs `du` as the daemon's own user, not root | `TestBuildCannotHideDiskUseFromTheWatchdog` (3 GiB in a 0700 directory went unseen) |
+| Phase 4 audit fixes reverted (volume removal, disk watchdog, tail bounds, digest check, host network) | `TestDaemonVolumeIsRemovedWithIt`, `TestBuildOverTheDiskLimitIsKilled`, `TestTailKeepsTheEndAndCapsLines`, `TestImageRefNeedsAFullDigest`, `TestBuildNetworkCannotBeHostOrNone` (each red before its fix) |
 
 Earlier phases: `JIT/Phase3.md` section 6.7 and `JIT/Phase4.md` section 6.7.
 

@@ -375,7 +375,8 @@ func buildFailure(ctx context.Context, err error) string {
 	switch {
 	case errors.As(err, &be):
 		return be.Error()
-	case errors.Is(err, builder.ErrTimeout), errors.Is(err, builder.ErrOutOfMemory), errors.Is(err, builder.ErrUnsupported):
+	case errors.Is(err, builder.ErrTimeout), errors.Is(err, builder.ErrOutOfMemory), errors.Is(err, builder.ErrDiskLimit),
+		errors.Is(err, builder.ErrUnsupported):
 		return err.Error()
 	case ctx.Err() != nil:
 		return "the executor shut down during the build; push again to retry"

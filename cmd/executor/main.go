@@ -87,6 +87,7 @@ func run() error {
 		RegistryPassword: cfg.Executor.RegistryPassword,
 		RegistryInsecure: cfg.Executor.RegistryInsecure,
 		MemoryBytes:      cfg.Executor.BuildMemoryMB << 20,
+		DiskBytes:        cfg.Executor.BuildDiskMB << 20,
 		NanoCPUs:         int64(cfg.Executor.BuildCPUs * 1e9),
 		Timeout:          cfg.Executor.BuildTimeout,
 	}, log)
