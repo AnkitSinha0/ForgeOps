@@ -428,6 +428,12 @@ func (c *Cloner) materialize(ctx context.Context, tree *object.Tree, dir string)
 			return err
 		}
 		if parent := path.Dir(f.Name); parent != "." {
+			// 0755, like the 0644/0755 files below, mirrors the modes Git records. They
+			// travel into the image, and runtime users aren't the owner: the static
+			// template copies the site as root and nginx serves it as uid 101, so 0750
+			// directories would hide every subdirectory. On the executor host nothing
+			// else can reach them: the workspace and each build's directory are 0700.
+			// #nosec G301 -- reasoned above (SECURITY_TESTING.md 3, 2026-12-23)
 			if err := root.MkdirAll(parent, 0o755); err != nil {
 				return unsafeOr(err)
 			}
